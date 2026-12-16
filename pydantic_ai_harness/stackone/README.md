@@ -4,9 +4,9 @@ Use `StackOne` when an agent needs to work with one of a user's linked business 
 Salesforce, or Zendesk. Each instance is scoped to one linked account, which is one authenticated connection between
 [StackOne](https://www.stackone.com) and a provider.
 
-[Source](https://github.com/pydantic/pydantic-ai-harness/tree/main/pydantic_ai_harness/stackone/)
+[Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/stackone/)
 
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://github.com/pydantic/pydantic-ai-harness#version-policy).
+> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
 ## Before you start
 
@@ -20,8 +20,16 @@ You also need an API key for the model your agent uses.
 
 ## Installation
 
+uv:
+
 ```bash
 uv add "pydantic-ai-harness[stackone]" "pydantic-ai-slim[openai,spec]"
+```
+
+pip:
+
+```bash
+pip install "pydantic-ai-harness[stackone]" "pydantic-ai-slim[openai,spec]"
 ```
 
 The `openai` and `spec` extras support the model and agent-spec examples below. Install the provider extra for a
@@ -106,12 +114,13 @@ Provider actions can return large exports. Combine StackOne with the
 ```python
 from pydantic_ai import Agent
 from pydantic_ai_harness import StackOne, ToolOutputLimits
+from pydantic_ai_harness.tool_output_limits import LocalFileStore
 
 agent = Agent(
     'openai:gpt-5',
     capabilities=[
         StackOne(account_id='your-linked-account-id'),
-        ToolOutputLimits(),
+        ToolOutputLimits(store=LocalFileStore()),
     ],
 )
 ```

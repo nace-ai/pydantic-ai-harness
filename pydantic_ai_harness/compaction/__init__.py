@@ -7,6 +7,7 @@ Each capability lives in its own module; shared utilities (token estimation, the
 from pydantic_ai_harness._warn import warn_class_renamed
 from pydantic_ai_harness.compaction._clamp_oversized_messages import ClampOversizedMessages
 from pydantic_ai_harness.compaction._clear_tool_results import ClearToolResults
+from pydantic_ai_harness.compaction._context_usage_events import REPORT_CONTEXT_USAGE_EVENTS, ContextUsageEvent
 from pydantic_ai_harness.compaction._context_window import (
     DEFAULT_CONTEXT_WINDOW,
     resolve_context_window,
@@ -21,6 +22,7 @@ from pydantic_ai_harness.compaction._shared import (
     CompactionStrategy,
     SupportsFocus,
     estimate_context_tokens,
+    estimate_message_tokens,
     estimate_token_count,
 )
 from pydantic_ai_harness.compaction._sliding_window_compaction import SlidingWindowCompaction
@@ -34,6 +36,8 @@ __all__ = [
     'ClearToolResults',
     'CompactionStrategy',
     'ContextUsage',
+    'ContextUsageEvent',
+    'REPORT_CONTEXT_USAGE_EVENTS',
     'ReportContextUsage',
     'DeduplicateFileReads',
     'FallbackCompaction',
@@ -47,6 +51,7 @@ __all__ = [
     'compact_now',
     'drain_summary_events',
     'estimate_context_tokens',
+    'estimate_message_tokens',
     'estimate_token_count',
     'is_pinned',
     'pin',

@@ -2,19 +2,42 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import re
+from collections.abc import AsyncIterable, Sequence
 from dataclasses import KW_ONLY, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import TypeAdapter, ValidationError
-from pydantic_ai import AbstractToolset
-from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
-from pydantic_ai.capabilities._tool_search import ToolSearch as _ToolSearch
-from pydantic_ai.messages import ModelResponse, NativeToolSearchReturnPart, SystemPromptPart
-from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector
 from typing_extensions import TypedDict
 
-from pydantic_ai_harness.code_mode._toolset import CodeModeMount, CodeModeOS, CodeModeResourceLimits, CodeModeToolset
+from pydantic_ai import AbstractToolset
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, ToolSearch as _ToolSearch
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import (
+    AgentStreamEvent,
+    ModelMessage,
+    ModelResponse,
+    NativeToolSearchReturnPart,
+    SystemPromptPart,
+    ToolSearchReturnPart,
+    post_compaction_window,
+)
+from pydantic_ai.tools import AgentDepsT, RunContext, ToolDefinition, ToolSelector
+from pydantic_ai_harness.code_mode._eager import EagerCodeModeToolset
+from pydantic_ai_harness.code_mode._repl_store import CodeModeReplStore
+from pydantic_ai_harness.code_mode._speculation import (
+    MAX_SPECULATIONS_PER_PART,
+    SpeculationCoordinator,
+    SpeculationStats,
+)
+from pydantic_ai_harness.code_mode._toolset import (
+    CodeModeMount,
+    CodeModeOS,
+    CodeModeResourceLimits,
+    CodeModeToolset,
+    as_os_handler,
+    in_durable_execution,
+)
 
 if TYPE_CHECKING:
     from pydantic_ai.capabilities.abstract import ValidatedToolArgs
@@ -26,6 +49,11 @@ _DISCOVERY_ANNOUNCEMENT_PREFIX = (
     'New functions are now available inside `run_code`. Their signatures have been '
     'added to the available-functions catalog in the system prompt'
 )
+_DISCOVERY_ANNOUNCEMENT_ORIGIN = 'pydantic-ai-harness.code_mode.discovery.v1'
+"""`SystemPromptPart.metadata['origin']` of a discovery announcement, whose `metadata['tools']` lists the names it announced."""
+# TODO: switch to `pydantic_ai._framing.neutralize_closing_tag` once it lands
+# (https://github.com/pydantic/pydantic-ai/pull/10547); this matches its escaping.
+_CLOSING_SYSTEM_TAG_OPENER = re.compile(r'<(?=\s*/\s*system(?=[\s/>]))', re.IGNORECASE)
 
 
 @dataclass
@@ -95,19 +123,82 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     """
 
     os_access: CodeModeOS | None = None
-    """Give sandboxed code environment variables, the clock, and file I/O through a handler you provide; unset, they are unavailable."""
+    """Give sandboxed code environment variables, the clock, and file I/O through a handler you provide; unset, they are unavailable.
+
+    Pass an `AbstractOS` such as `OSAccess`, or a handler called with keyword arguments (see
+    `pydantic_monty.OsHandler`). A plain function is called from a Monty thread, not the event
+    loop's thread, with the run's contextvars set, so it must not touch asyncio objects; an `async`
+    handler is awaited on an event loop instead. Inside a Temporal workflow, clock, environment, and
+    randomness calls run on the workflow's own thread, so the handler can use `workflow.now()`.
+    The positional `(name, args, kwargs)` form is deprecated.
+    """
 
     mount: CodeModeMount | None = None
     """Host directories to expose to sandboxed `pathlib` code; each mount's `mode` controls whether writes reach the host."""
 
     resource_limits: CodeModeResourceLimits | Literal['unlimited'] | None = None
-    """Sandbox execution limits, applied per Monty session.
+    """Sandbox execution limits.
 
-    `None` applies a 30-second execution and 256 MiB heap backstop. The guarantee is per snippet:
-    no single `run_code` snippet runs longer than `max_duration_secs`. It is not a run-wide budget,
-    since consecutive calls share one session allowance and any reset of the session (`restart:
-    true`, a crash, a type error, a host-side failure) starts a fresh one. `'unlimited'` removes
-    both caps.
+    `None` applies a 30-second execution and 256 MiB heap backstop. `max_duration_secs` is per
+    snippet: no single `run_code` snippet runs longer than it, and it is not a run-wide budget.
+    `'unlimited'` removes the time and memory caps, but Monty's finite suspension budget still
+    applies. Set `max_suspensions` to bound cumulative host interactions across consecutive snippets.
+    """
+
+    eager: bool = False
+    """Execute complete streamed statements before the `run_code` call finishes.
+
+    Needs asyncio, like the sandbox executor, and is inactive under durable execution. Side
+    effects cannot be rolled back and run before hooks on `run_code` see the completed call.
+    See the Code Mode guide for the execution and `restart` semantics.
+    """
+
+    speculate: Sequence[str] | Literal['declared'] | None = None
+    """Launch side-effect-free sandbox calls while the `run_code` arguments are still streaming.
+
+    Calls to eligible functions whose arguments are all keyword literals start as soon as their
+    text has streamed; when the completed snippet dispatches the same call, the in-flight result
+    is adopted instead of starting cold. Pass the names of tools that are safe to run early, or
+    `'declared'` to trust what the tools declare about themselves (`Tool(metadata={'read_only':
+    True})` or the MCP `readOnlyHint` annotation). At most `max_tool_calls` (and never more than
+    32) calls start early per `run_code` call, and they do not reserve from `max_tool_calls`:
+    unclaimed launches are extra bounded work alongside the dispatches the snippet makes.
+    Composes with `eager`. Inactive under durable execution and when the run's parallel
+    execution mode is sequential. See the Code Mode guide for the mechanics.
+    """
+
+    monty_sandbox_url: str | None = None
+    """Run sandboxed code on remote Monty workers reached over this `ws://` or `wss://` URL.
+
+    Only execution moves: tool dispatch, mounts, `os_access`, and print capture stay host-side
+    over the connection.
+
+    Use `wss://` unless the server is on a network you trust: the connection carries the tool calls
+    your agent executes, so anyone who can intercept it can choose what your tools run.
+    """
+
+    repl_store: CodeModeReplStore[AgentDepsT] | None = None
+    """Keep the `run_code` REPL across agent runs in this store.
+
+    Unset, each agent run starts a fresh REPL. With a store, a run that calls `run_code` restores
+    the state the store returns and saves the REPL when it ends, so a conversation of several runs
+    keeps its variables, imports, and function definitions. After `restart: true` the run saves its
+    new REPL, or `None` when the restarted snippet failed before creating one. A state Monty cannot
+    load is dropped and the run starts fresh. Not used under durable execution. See the Code Mode
+    guide for an example.
+    """
+
+    execution_mode: Literal['snapshot', 'async'] = 'snapshot'
+    """Use `async` for prompt cancellation of a snippet that is computing in the VM.
+
+    The default snapshot runner drives each feed through protocol turns it cannot interrupt, so
+    cancelling `run_code` mid-computation waits for the VM to suspend or hit its time limit; it
+    also supports restricted workflow event loops (Temporal/DBOS). Async execution runs the feed
+    through `AsyncMontySession.feed_run`: cancelling the `run_code` call interrupts the VM
+    immediately (the pool discards that worker and the next call starts a fresh REPL), and the
+    nested tool tasks the snippet started are cancelled and awaited before the call unwinds.
+    Requires a standard asyncio loop and parallel tools; not compatible with `eager`, `speculate`,
+    `os_access`, `mount`, `monty_sandbox_url` or `repl_store`.
     """
 
     dynamic_catalog: bool = False
@@ -140,20 +231,72 @@ class CodeMode(AbstractCapability[AgentDepsT]):
     keeps the system prompt shorter and is the better choice.
     """
 
-    _announced_tools: set[str] = field(default_factory=set[str], init=False, repr=False)
+    speculation_stats: SpeculationStats = field(default_factory=SpeculationStats, init=False, repr=False)
+    """Aggregate launch/adopt/evict counters across this instance's runs, when `speculate` is set."""
+
+    _speculation: SpeculationCoordinator[AgentDepsT] | None = field(default=None, init=False, repr=False)
+
+    _in_flight_announcements: set[str] = field(default_factory=set[str], init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        # Converted once here, so the per-run copies and the toolsets built from this do not warn again.
+        self.os_access = as_os_handler(self.os_access)
+        if isinstance(self.speculate, str) and self.speculate != 'declared':
+            raise UserError(
+                f"`speculate` accepts a list of tool names or the string 'declared', not {self.speculate!r}. "
+                'To allowlist one tool, pass a one-element list.'
+            )
 
     def get_ordering(self) -> CapabilityOrdering:
         """CodeMode wraps around ToolSearch so that search_tools stays native."""
         return CapabilityOrdering(position='outermost', wraps=[_ToolSearch])
 
     async def for_run(self, ctx: RunContext[AgentDepsT]) -> CodeMode[AgentDepsT]:
-        """Return a fresh instance so concurrent runs don't share `_announced_tools`."""
-        if not self.dynamic_catalog:
+        """Return a fresh instance so concurrent runs don't share announcement or speculation state."""
+        if not self.dynamic_catalog and self.speculate is None:
             return self
-        return replace(self)
+        clone = replace(self)
+        # `replace` re-runs `__init__`, resetting `init=False` fields: in-flight announcements start
+        # fresh (intended), and the stats object is rebound so callers holding this instance
+        # observe counters accumulated by its per-run clones.
+        clone.speculation_stats = self.speculation_stats
+        if self.speculate is not None:
+            allowlist = 'declared' if isinstance(self.speculate, str) else frozenset(self.speculate)
+            clone._speculation = SpeculationCoordinator(
+                allowlist=allowlist,
+                stats=self.speculation_stats,
+                launch_cap=min(MAX_SPECULATIONS_PER_PART, self.max_tool_calls),
+            )
+        return clone
+
+    async def before_model_request(
+        self,
+        ctx: RunContext[AgentDepsT],
+        request_context: ModelRequestContext,
+    ) -> ModelRequestContext:
+        """Clear announcements that the next model step has incorporated or discarded."""
+        self._in_flight_announcements.clear()
+        return request_context
 
     def get_wrapper_toolset(self, toolset: AbstractToolset[AgentDepsT]) -> AbstractToolset[AgentDepsT] | None:
         """Wrap the agent's assembled toolset, splitting it into native + sandboxed subsets if needed."""
+        if self.execution_mode == 'async' and self.eager:
+            raise UserError('Async code mode is not compatible with eager execution.')
+        if self.eager:
+            return EagerCodeModeToolset(
+                wrapped=toolset,
+                tool_selector=self.tools,
+                max_retries=self.max_retries,
+                max_tool_calls=self.max_tool_calls,
+                resource_limits=self.resource_limits,
+                dynamic_catalog=self.dynamic_catalog,
+                os_access=self.os_access,
+                mount=self.mount,
+                monty_sandbox_url=self.monty_sandbox_url,
+                repl_store=self.repl_store,
+                capability=self,
+                speculation=self._speculation,
+            )
         return CodeModeToolset(
             wrapped=toolset,
             tool_selector=self.tools,
@@ -163,7 +306,40 @@ class CodeMode(AbstractCapability[AgentDepsT]):
             dynamic_catalog=self.dynamic_catalog,
             os_access=self.os_access,
             mount=self.mount,
+            monty_sandbox_url=self.monty_sandbox_url,
+            repl_store=self.repl_store,
+            capability=self,
+            speculation=self._speculation,
+            execution_mode=self.execution_mode,
         )
+
+    @property
+    def has_wrap_run_event_stream(self) -> bool:
+        """Report the stream hook only when a streamed execution tier is enabled.
+
+        The base class detects a class-level override, which would put every `CodeMode` user in
+        streaming mode; gating on the instance keeps plain `CodeMode` runs non-streaming.
+        """
+        return self.eager or self.speculate is not None
+
+    async def wrap_run_event_stream(
+        self,
+        ctx: RunContext[AgentDepsT],
+        *,
+        stream: AsyncIterable[AgentStreamEvent],
+    ) -> AsyncIterable[AgentStreamEvent]:
+        """Feed streamed `run_code` argument deltas to the eager pump and the speculation launcher.
+
+        Wrapped events pass through unmodified; the watchers act by side effect, enqueueing
+        closed statements for the live REPL and launching eligible calls. Inactive under durable
+        execution, where overlapping non-deterministic work with the stream has no place in a
+        replayed workflow.
+        """
+        toolset = None if in_durable_execution(ctx) else CodeModeToolset.from_run_context(ctx)
+        async for event in stream:
+            yield event
+            if toolset is not None:
+                await toolset.observe_stream_event(event, ctx)
 
     async def after_tool_execute(
         self,
@@ -203,16 +379,74 @@ class CodeMode(AbstractCapability[AgentDepsT]):
         return response
 
     def _announce_newly_discovered(self, ctx: RunContext[AgentDepsT], names: Sequence[str]) -> None:
-        """Enqueue a system-prompt announcement for any names we haven't already announced."""
-        fresh = [n for n in names if n not in self._announced_tools]
+        """Enqueue names absent from visible history and the current step's pending queue."""
+        announced = _visible_announced_tools(ctx.messages)
+        fresh = list(dict.fromkeys(n for n in names if n not in announced and n not in self._in_flight_announcements))
         if not fresh:
             return
-        self._announced_tools.update(fresh)
-        listing = ', '.join(f'`{name}`' for name in fresh)
+        self._in_flight_announcements.update(fresh)
+        # A name can come from a remote MCP server, so one carrying `</system>` must not be able to end
+        # the `<system>` element that models without inline system prompts receive this in.
+        listing = ', '.join(f'`{_neutralize_closing_system_tag(name)}`' for name in fresh)
         # Enqueue a `SystemPromptPart` so the announcement is framed as system-level context.
         # Mid-conversation `SystemPromptPart`s are rendered inline (not hoisted to the top-level
         # system prompt) on all providers since pydantic/pydantic-ai#5509, so this is cache-safe.
-        ctx.enqueue(SystemPromptPart(content=f'{_DISCOVERY_ANNOUNCEMENT_PREFIX}: {listing}.'))
+        ctx.enqueue(
+            SystemPromptPart(
+                content=f'{_DISCOVERY_ANNOUNCEMENT_PREFIX}: {listing}.',
+                metadata={'origin': _DISCOVERY_ANNOUNCEMENT_ORIGIN, 'tools': fresh},
+            )
+        )
+
+
+def _neutralize_closing_system_tag(text: str) -> str:
+    """Escape the `<` of every closing `system` tag in `text` as `&lt;`, and leave everything else as written."""
+    return _CLOSING_SYSTEM_TAG_OPENER.sub('&lt;', text)
+
+
+def _visible_announced_tools(messages: Sequence[ModelMessage]) -> set[str]:
+    """Read the names announced after the latest compaction boundary.
+
+    An announcement is identified by its `SystemPromptPart.metadata`, never by its text: the text carries
+    names a remote server chose, so a system prompt that merely reads like one, or a name shaped like a
+    list of names, must not count. Part metadata survives serialization and the merging of adjacent
+    requests, and an announcement a history processor or a UI round trip dropped no longer counts, so the
+    tool is announced again when it's next discovered.
+
+    Histories recorded before announcements were marked hold unmarked ones, recognizable only by their
+    text. For those, the names discovered by the window's search returns count instead, as every search
+    return was announced as soon as it arrived. That reads `ToolSearchReturnPart` and
+    `NativeToolSearchReturnPart` by type, so an announcement-shaped system prompt can at most bring back
+    that reading, never add a name of its own.
+    """
+    window = post_compaction_window(messages)
+    announced: set[str] = set()
+    legacy = False
+    for message in window:
+        for part in message.parts:
+            if not isinstance(part, SystemPromptPart):
+                continue
+            if part.metadata is None:
+                legacy = legacy or part.content.startswith(_DISCOVERY_ANNOUNCEMENT_PREFIX)
+            elif part.metadata.get('origin') == _DISCOVERY_ANNOUNCEMENT_ORIGIN:
+                announced.update(_announced_names(part.metadata.get('tools')))
+    if legacy:
+        for message in window:
+            for part in message.parts:
+                if isinstance(part, ToolSearchReturnPart | NativeToolSearchReturnPart):
+                    announced.update(_extract_discovered_names(part.content))
+    return announced
+
+
+_NAMES_ADAPTER = TypeAdapter(list[str])
+
+
+def _announced_names(tools: object) -> list[str]:
+    """Read an announcement's `metadata['tools']`, or `[]` if it isn't a list of names."""
+    try:
+        return _NAMES_ADAPTER.validate_python(tools)
+    except ValidationError:
+        return []
 
 
 class _DiscoveredCatalog(TypedDict):

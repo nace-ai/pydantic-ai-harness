@@ -12,11 +12,34 @@ checkpointing, a resumed run would repeat every model request and tool call.
 
 ## Installation
 
+uv:
+
 ```bash
-pip install "pydantic-ai-harness[aws-lambda,bedrock]"
+uv add "pydantic-ai-harness[aws-lambda]"
+```
+
+pip:
+
+```bash
+pip install "pydantic-ai-harness[aws-lambda]"
 ```
 
 The AWS Durable Execution SDK requires Python 3.11 or newer.
+
+The quick start below uses a Bedrock provider model, which needs the Bedrock SDK from
+`pydantic-ai-slim[bedrock]`:
+
+uv:
+
+```bash
+uv add "pydantic-ai-harness[aws-lambda]" "pydantic-ai-slim[bedrock]"
+```
+
+pip:
+
+```bash
+pip install "pydantic-ai-harness[aws-lambda]" "pydantic-ai-slim[bedrock]"
+```
 
 ## Quick start
 
@@ -232,5 +255,5 @@ request is already applied inside the durable step. Attach it alongside other ca
 - [AWS Lambda durable functions](https://docs.aws.amazon.com/lambda/latest/dg/durable-functions.html)
 - [AWS Durable Execution SDK for Python](https://github.com/aws/aws-durable-execution-sdk-python)
 - [Pydantic AI durable execution](https://pydantic.dev/docs/ai/durable_execution/overview/)
-- [AWS Lambda Durability source code](https://github.com/pydantic/pydantic-ai-harness/tree/main/pydantic_ai_harness/aws_lambda/)
-- [Pydantic AI Harness version policy](https://github.com/pydantic/pydantic-ai-harness#version-policy)
+- [AWS Lambda Durability source code](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/aws_lambda/)
+- [Pydantic AI Harness version policy](https://pydantic.dev/docs/ai/harness/#version-policy)

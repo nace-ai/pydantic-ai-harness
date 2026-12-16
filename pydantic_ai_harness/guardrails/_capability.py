@@ -32,14 +32,15 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, assert_never
+
+import anyio
 
 from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering, Instrumentation, WrapModelRequestHandler
 from pydantic_ai.exceptions import ModelRetry, SkipModelRequest, UserError
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai.tools import AgentDepsT, RunContext
-from typing_extensions import assert_never
-
+from pydantic_ai_harness._background_completion import get_background_completion
 from pydantic_ai_harness.guardrails._exceptions import OutputBlocked
 from pydantic_ai_harness.guardrails._shared import (
     GuardOutcome,
@@ -101,10 +102,16 @@ def _extract_prompt(ctx: RunContext[AgentDepsT], messages: Sequence[ModelMessage
     so that sub-agent calls or resumed runs without a fresh prompt still work.
     """
     if ctx.prompt is not None:
+        completion = get_background_completion(ctx.prompt)
+        if completion is not None:
+            return completion.content
         return ctx.prompt if isinstance(ctx.prompt, str) else str(ctx.prompt)
     for message in reversed(messages):
         for part in reversed(message.parts):
             if isinstance(part, UserPromptPart):
+                completion = get_background_completion(part.content)
+                if completion is not None:
+                    return completion.content
                 return part.content if isinstance(part.content, str) else str(part.content)
     return None
 
@@ -116,19 +123,25 @@ def _replace_prompt(messages: Sequence[ModelMessage], new_content: str) -> bool:
     sequence of parts, and a `str` written over it would send the model the
     replacement text alone -- the images, documents and audio the user attached
     would be gone, with nothing in the run to say so.
+    Singleton native background completions are rewritten in place, preserving
+    their metadata.
     """
     for message in reversed(messages):
         for part in reversed(message.parts):
             if isinstance(part, UserPromptPart):
-                if not isinstance(part.content, str):
-                    raise UserError(
-                        'An InputGuardrail returned GuardrailResult.replace() for a multimodal prompt. The prompt '
-                        f'holds {type(part.content).__name__} rather than text, so writing the replacement over it '
-                        'would drop the attached parts. Return GuardrailResult.allow() or GuardrailResult.block() '
-                        'for prompts that are not plain text, or guard the output instead.'
-                    )
-                part.content = new_content
-                return True
+                if isinstance(part.content, str):
+                    part.content = new_content
+                    return True
+                completion = get_background_completion(part.content)
+                if completion is not None:
+                    completion.content = new_content
+                    return True
+                raise UserError(
+                    'An InputGuardrail returned GuardrailResult.replace() for a multimodal prompt. The prompt '
+                    f'holds {type(part.content).__name__} rather than text, so writing the replacement over it '
+                    'would drop the attached parts. Return GuardrailResult.allow() or GuardrailResult.block() '
+                    'for prompts that are not plain text, or guard the output instead.'
+                )
     return False
 
 
@@ -301,7 +314,26 @@ class InputGuardrail(AbstractCapability[AgentDepsT]):
                 if not task.done():
                     task.cancel()
 
-            await asyncio.gather(guard_task, handler_task, return_exceptions=True)
+            # Run cancellation (`cancel_run()`, `anyio.fail_after`) can land here with an
+            # enclosing anyio scope already cancelled, and that scope re-cancels its tasks on
+            # every event-loop cycle -- each delivery either aborts the drain below outright
+            # (abandoning the guard and handler tasks mid-unwind) or is forwarded through the
+            # `gather` into both tasks, breaking any await their cleanup performs. Shield the
+            # drain so both tasks fully unwind before the cancellation propagates. The shield
+            # holds for anyio-scope cancellation; a raw second `Task.cancel()` can still
+            # pierce it.
+            #
+            # Not an anyio task group, deliberately. The children being raw asyncio tasks is
+            # what confines the re-delivery to this host task: anyio only re-cancels tasks its
+            # scopes track, so each child sees exactly one `.cancel()` and unwinds cleanly. As
+            # task-group children they would be re-cancelled inside their own cleanup on every
+            # cycle -- the failure above, one level down. A task group also cannot shield only
+            # its drain (`tg.cancel_scope.shield = True` covers the whole race, blocking
+            # `cancel_run()` outright), and anyio >= 4 wraps child exceptions in
+            # `BaseExceptionGroup`, which would keep the guard's `SkipModelRequest` from
+            # reaching pydantic-ai unwrapped.
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(guard_task, handler_task, return_exceptions=True)
 
 
 @dataclass

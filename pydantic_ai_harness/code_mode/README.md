@@ -2,7 +2,7 @@
 
 Replace individual tool calls with a single sandboxed Python execution environment.
 
-[Source](https://github.com/pydantic/pydantic-ai-harness/tree/main/pydantic_ai_harness/code_mode/)
+[Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/code_mode/)
 
 ## The problem
 
@@ -61,7 +61,7 @@ tokyo_c = round((tokyo['temp_f'] - 32) * 5 / 9, 1)
 
 The [harness Quick start](../../README.md#quick-start) wires `CodeMode` up against an MCP server and a web search and asks it to find the most-discussed Hacker News story across three feeds, pull the comment thread and the submitter's profile, and search the web for follow-up coverage. CodeMode collapses that into two `run_code` calls: the first fetches all three feeds in parallel via `asyncio.gather`, dedupes by id, filters by score, and ranks by comment count -- in plain Python; the second batches the three follow-up calls (`hn_get_thread`, `hn_get_user`, `duckduckgo_search`) together.
 
-[![CodeMode's first run_code: parallel asyncio.gather over three HN feeds, then a dedupe and a score filter](../../docs/images/code-mode-trace.png)](https://logfire-us.pydantic.dev/public-trace/84bcf123-2106-49da-9f6f-5c26395339bb?spanId=7650806a0785b946)
+<!-- Trace screenshot removed until it is Tinified: https://github.com/pydantic/pydantic-ai/issues/8824 -->
 
 **[See the full Logfire trace ->](https://logfire-us.pydantic.dev/public-trace/84bcf123-2106-49da-9f6f-5c26395339bb?spanId=7650806a0785b946)** Each `run_code` span fans out into the tool calls the model issued from inside the sandbox -- the easiest way to understand what code mode actually did. See the [Pydantic AI Logfire docs](https://ai.pydantic.dev/logfire/) for setup details.
 
@@ -69,18 +69,41 @@ The [harness Quick start](../../README.md#quick-start) wires `CodeMode` up again
 
 Code mode requires the Monty sandbox:
 
+uv:
+
 ```bash
 uv add "pydantic-ai-harness[codemode]"
 ```
 
+pip:
+
+```bash
+pip install "pydantic-ai-harness[codemode]"
+```
+
 The `code-mode` extra is also supported as an alias.
+
+## Async execution
+
+`CodeMode(execution_mode='async')` runs each snippet through `AsyncMontySession.feed_run`
+instead of the snapshot loop. Cancelling a `run_code` call interrupts the VM immediately
+(the pool discards that worker and the next call starts a fresh REPL), then cancels and
+awaits the nested tool tasks the snippet started before the call unwinds, so tools must
+cooperate with asyncio cancellation. The default mode cannot interrupt a snippet that is
+computing in the VM.
+
+This mode supports parallel tools only, and composes with `max_tool_calls`,
+`resource_limits` (time awaiting external tools does not count toward `max_duration_secs`)
+and `dynamic_catalog`. It is not compatible with `eager`, `speculate`, `os_access`,
+`mount`, `monty_sandbox_url` or `repl_store`, and unsupported configurations raise
+`UserError`. It requires a standard asyncio event loop; keep the default mode inside
+Temporal or other restricted workflow loops.
 
 ## Selective tool sandboxing
 
 By default, `CodeMode(tools='all')` sandboxes every eligible regular tool. Framework control tools,
 undiscovered deferred tools, native fallbacks, and other code-execution tools remain native. Shell
-surfaces count as code-execution tools: `Shell`'s `run_command` and `start_command`, and
-`ModalSandbox`'s `run_command`, sit beside `run_code` rather than inside it, so the model never has
+surfaces count as code-execution tools: `Shell`'s `run_command` and `start_command` sit beside `run_code` rather than inside it, so the model never has
 to quote a shell command inside a generated Python string. `CapabilityCreation`'s
 `author_capability` stays native for the same reason: its argument is a complete Python module.
 Their non-command tools (`read_file`, `check_command`, and so on) are folded into `run_code` like
@@ -191,59 +214,388 @@ result
 Printed output is limited to 10 MiB. Exceeding the limit makes `run_code` return a model retry.
 
 Sandbox execution is bounded by `resource_limits`, which defaults to 30 seconds of execution time
-and a 256 MiB heap. What this guarantees is a per-snippet ceiling: no single `run_code` snippet runs
-longer than `max_duration_secs` of sandbox time, which is what stops a runaway loop. Time spent
-awaiting a nested tool is excluded from that timer.
+and a 256 MiB heap. `max_duration_secs` applies to each `run_code` snippet: each snippet gets at most that much
+sandbox time, which is what stops a runaway loop. Time spent awaiting a nested tool is
+excluded. A snippet that hits the limit is stopped and its session is reset, so any variables,
+imports, and definitions have to be recreated. The retry `run_code` returns says so and reports the
+nested calls the snippet already made.
 
-It is not a run-wide CPU budget, and it cannot be relied on as one. Monty applies the limits per
-sandbox session, so consecutive `run_code` calls draw down one shared allowance and each new session
-starts with a full one. Sessions are replaced by `restart: true` and by the failures that reset the
-REPL: a worker crash, a type error, a host-side failure, and a syntax error before any code has run.
-Each of those renews the allowance without the model asking for a restart. An ordinary exception
-inside a snippet is not one of them.
+Sleeping is not execution time, so it has its own allowance of the same length: a snippet may sleep
+for at most `max_duration_secs` in total. A sleep that would go past it raises `TimeoutError` in the
+sandbox without waiting, and the session is kept. The allowance still applies inside a Temporal
+workflow, where the execution-time limit is off; only `resource_limits='unlimited'` removes it.
 
-Once a session's allowance is spent, every later `run_code` call fails on arrival, including
-snippets that would cost almost nothing, because they reuse the same session. Rewriting the code
-does not help. `restart: true` is what recovers it, at the cost of the REPL state that session was
-holding, so any variables, imports, and definitions have to be recreated. `run_code` says as much
-in the retry it returns, and that retry also reports the nested calls the snippet already made, so
-restarting does not throw away the only record of them. The behaviour is worth knowing when
-choosing `max_duration_secs`: set it low and a long agent run will spend it on ordinary work and
-pay a restart to continue.
+Monty also limits cumulative suspensions with `max_suspensions` (default 1,000 per session).
+External calls, OS callbacks, name lookups and future resolutions each consume this budget, so
+it is not a tool-call count. Consecutive snippets share it. After exhaustion, further host
+interactions fail, although pure Python using existing state may still work. `run_code` includes
+the started-call summary and explicit restart guidance: inspect partial results before continuing,
+since `restart: true` discards REPL state and replaying completed calls repeats their side effects.
+There is no automatic restart or replay for exhaustion.
 
 Nested tool calls are bounded separately by `max_tool_calls`, which defaults to 100 per `run_code`
 call. The budget is reserved before each call is scheduled, so a snippet cannot dispatch more work
 than it allows. A call past the budget fails at its call site inside the sandbox. A snippet that
 catches the error keeps the results of the calls that already completed and can return them. A
 snippet that lets it propagate gets a model retry reporting how many nested calls started,
-followed by per-call detail: what each was called with, and whether it returned, raised, or was
-denied. Calls that raised are included rather than filtered out, since a tool can apply a change
-before failing. That detail is bounded -- arguments and results are previewed, and the list stops
+followed by per-call detail: what each was called with, and whether it returned, did not finish, or was
+denied. Calls that did not finish are included rather than filtered out, since a tool can apply a change
+before it stops. That detail is bounded -- arguments and results are previewed, and the list stops
 at a size cap and says how many entries it left out -- so a large payload cannot inflate the
 retry. The reported total stays exact whether or not the list was cut, which is what tells the
 model some calls are missing from what it can see. The list is context for the model, not a guard:
 nothing stops it from calling those tools again, so treat it as informing the next attempt rather
 than preventing a repeat.
 
-Override them with `resource_limits={'max_duration_secs': 10, 'max_memory': 134_217_728}` and
+Override them with `resource_limits={'max_duration_secs': 10, 'max_memory': 134_217_728, 'max_suspensions': 10_000}` and
 `max_tool_calls=25`. Pass `resource_limits='unlimited'` only when another execution boundary
-supplies equivalent limits.
+supplies equivalent limits. It removes the time and memory caps, but leaves Monty's default
+suspension budget in place; suspensions cannot be unlimited.
+
+Nested tool calls also count toward the run's
+[`tool_calls_limit`](https://pydantic.dev/docs/ai/core-concepts/agent/#usage-limits), together with the
+`run_code` call that makes them. Each nested call is checked before it runs, counting the calls still
+pending, and one that would exceed the limit ends the run with `UsageLimitExceeded`, as a top-level tool
+call does. Catching the error inside the snippet does not prevent this.
 
 When `CodeMode` runs inside a Temporal workflow, it disables `max_duration_secs`, including an
 explicit override. `run_code` is replayed in workflow code, so measuring elapsed time there could
-make replay choose a different path from the recorded workflow. The memory cap still applies. Put
+make replay choose a different path from the recorded workflow. The memory and suspension caps still apply. Put
 time-bounded work behind a Temporal activity instead.
+
+## Concurrent tool calls
+
+Sandboxed tools render as `async def` functions, so generated code can start several calls and
+await them together with `asyncio.gather`. Whether those calls overlap follows the run's
+[parallel execution mode](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#parallel-tool-calls-concurrency):
+
+- `'parallel'` (the default) and `'parallel_ordered_events'` run gathered calls concurrently.
+  `'parallel_ordered_events'` only orders the result events of top-level tool calls, which nested
+  calls do not emit. It is the mode `DBOSDurability` uses by default.
+- `'sequential'` runs gathered calls one at a time, in the order the code started them.
+
+A tool marked `sequential=True` renders as a plain `def` and runs alone in every mode: calls the
+code started before it finish first.
+
+Durable engines that record nested calls as steps number them as they start. When a tool or a
+capability hook such as `before_tool_execute` awaits before its step starts, concurrent calls can
+start their steps in a different order on recovery. Pass `parallel_execution_mode='sequential'` to
+the durability capability to run nested calls one at a time.
 
 ## REPL state
 
-State persists between `run_code` calls within the same agent run -- variables, imports, and function definitions carry over. Pass `restart: true` in the tool call to reset state. If a worker crash or host-side execution failure invalidates the session, `run_code` returns a model retry that reports the reset; the next snippet must recreate any required state.
+State persists between `run_code` calls within the same agent run -- variables, imports, and function definitions carry over. Pass `restart: true` in the tool call to reset state. If a worker crash or host-side execution failure invalidates the session, `run_code` returns a model retry that reports the reset and the nested calls that already started; the next snippet must recreate any required state.
+
+### Keep the REPL across runs
+
+Each agent run starts its own REPL, so a conversation made of several runs loses its sandbox state between them. Pass a `repl_store` to keep it: a run that calls `run_code` loads the state the store returns before its first snippet, and saves the REPL to the store when the run ends. The store is any object with async `load` and `save` methods (`pydantic_ai_harness.code_mode.CodeModeReplStore`), and the state is Monty's opaque dump of the REPL. Key it by `ctx.conversation_id`, which stays the same across runs when you pass `conversation_id` or the previous run's `message_history`:
+
+```python
+from pydantic_ai import Agent, RunContext
+from pydantic_ai_harness import CodeMode
+
+
+class InMemoryReplStore:
+    def __init__(self) -> None:
+        self.states: dict[str, bytes] = {}
+
+    async def load(self, ctx: RunContext) -> bytes | None:
+        return self.states.get(ctx.conversation_id or '')
+
+    async def save(self, ctx: RunContext, state: bytes | None) -> None:
+        key = ctx.conversation_id or ''
+        if state is None:
+            self.states.pop(key, None)
+        else:
+            self.states[key] = state
+
+
+agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[CodeMode(repl_store=InMemoryReplStore())])
+```
+
+- A run that never calls `run_code` neither loads nor saves.
+- `restart: true` skips the saved state. The run then saves its new REPL, or calls `save(ctx, None)` when the restarted snippet failed before creating one.
+- A restored REPL keeps the resource limits it was saved under, so the state records the run's resolved `resource_limits`. A state saved under other limits, or one Monty cannot load, such as a truncated dump or one from an incompatible Monty version, is dropped with a logged warning, and the run starts a fresh REPL.
+- Monty does not authenticate a dump. Return only states your application saved, from storage no one else can write to.
+- A timeout, worker crash, or cancelled snippet that resets the REPL keeps the state saved before the run, unless a later snippet in the run builds a new REPL, which is then saved. A cancelled run still saves an idle REPL.
+- A store error does not fail the run: a failed `load` starts a fresh REPL, and a failed `save` leaves the stored state as it was. A `save` still running after 10 seconds is cancelled, but work it handed to a thread may still finish, so write atomically. Each is logged as a warning.
+- Restored state skips the type check a fresh REPL's first snippet gets, since the checker does not know the restored names.
+- The dump holds every live value, so it can be large. To bound it, have `save` drop an oversized state and forget the old one. With `monty_sandbox_url`, a server that keeps sessions returns a record ID instead, which lives as long as the server keeps it, and a server that keeps nothing fails every save with a logged warning.
+- The store is not used under durable execution, where its I/O would run in replayed workflow code.
+
+## Eager execution
+
+Normally, `CodeMode` waits for the model to finish writing a `run_code` call before it
+runs any code. Set `eager=True` to start sooner:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import CodeMode
+
+agent = Agent(
+    'openai:gpt-5.6-sol',
+    capabilities=[CodeMode(eager=True)],
+)
+```
+
+For example, suppose the model produces this code one line at a time:
+
+```python
+first = await fetch_item(item_id=1)
+second = await fetch_item(item_id=2)
+[first, second]
+```
+
+With eager mode, the first call to `fetch_item` can begin as soon as the first line is
+complete. `CodeMode` continues receiving the remaining lines at the same time. Without
+eager mode, neither call begins until the model has produced the whole snippet.
+
+The code still counts as one `run_code` call. It uses one REPL session, one tool-call limit,
+and one combined result. Hooks on `fetch_item` and other tools called by the code still run.
+Hooks around `run_code` itself run only after the model has finished writing the call, so
+they cannot approve or change lines that eager mode has already run.
+
+Configured Monty resource limits still apply, but `max_duration_secs` and the sleep allowance
+count per fragment: each eager fragment and the remaining code get their own, so an eager
+call can run longer in total than the same code without eager mode. Memory is shared by the
+session.
+
+Keep these limitations in mind:
+
+- Eager mode cannot undo side effects from code that has already run.
+- If the model later requests `restart: true`, some work may run again.
+- If the model changes an earlier line while streaming, `CodeMode` resets the REPL and asks
+  the model to send the code again.
+- Eager mode trusts that the provider preserves the streamed `run_code` part and its tool
+  name. If a provider removes or renames the part, the work that already ran cannot be
+  undone.
+- Eager execution is used only when `run_code` is the first tool call in a model response.
+  Later tool calls wait for normal dispatch so they run in the order the model requested.
+- Eager mode is disabled when using durable execution such as Temporal or DBOS.
+- Eager mode needs asyncio, like the rest of the sandbox executor.
+- If a statement is interrupted before it finishes, for example because the call failed
+  validation, the session restarts and the next snippet must recreate its state.
+- Nested tools called from eager statements must cooperate with asyncio cancellation. When
+  a run ends or a streamed call is invalidated, `CodeMode` cancels the in-flight work and
+  waits a bounded time (currently 5 seconds) for it to release. Work that does not release
+  in time is abandoned; it cannot start further tool calls.
+- Tools called from statements that ran early are traced before the `run_code` span opens.
+
+## Speculative execution
+
+`speculate` starts side-effect-free tool calls while the model is still writing the
+`run_code` call. As the `code` argument streams in, `CodeMode` looks for calls to the named
+tools whose arguments are all keyword literals. Each one starts once the line that completes
+it has streamed, even if the statement around it (an `if` arm, a `with` body) is not finished
+yet. When the completed snippet runs and reaches the same call, it takes the result that is
+already in flight instead of starting the tool cold. This overlaps tool latency with
+model generation (speculative programmatic tool calling,
+<https://alexzhang13.github.io/blog/2026/spec-ptc/>).
+
+### Choose tools that are safe to run early
+
+A speculated call can run for a branch the snippet never takes. Read-only is necessary but
+not sufficient: reading changing state earlier can produce a different answer. Choose tools
+whose results and external interactions are acceptable at launch time, even if never used.
+Unused requests can still incur API charges, consume rate limits, and send arguments to an
+external service. Cancellation does not undo a request that has already been sent.
+
+This example registers two independent lookups over fixed data. Running it requires provider
+credentials, such as `OPENAI_API_KEY`. Real network lookups offer more opportunity to overlap
+latency than these local functions.
+
+```python {names="defined"}
+from pydantic_ai import Agent
+from pydantic_ai_harness import CodeMode
+
+
+def lookup_author(*, title: str) -> str:
+    """Find a book's author in a fixed catalog."""
+    return {'Frankenstein': 'Mary Shelley'}.get(title, 'Unknown')
+
+
+def lookup_year(*, title: str) -> int | None:
+    """Find a book's publication year in a fixed catalog."""
+    return {'Frankenstein': 1818}.get(title)
+
+
+code_mode = CodeMode(speculate=['lookup_author', 'lookup_year'])
+agent = Agent(
+    'openai:gpt-5.6-sol',
+    capabilities=[code_mode],
+    tools=[lookup_author, lookup_year],
+)
+result = agent.run_sync(
+    'Use run_code to look up the author and publication year of Frankenstein. '
+    'Call both tools independently with the literal keyword argument title="Frankenstein".'
+)
+print(result.output)
+print(code_mode.speculation_stats)
+```
+
+The model chooses the snippet, so the prompt does not guarantee speculative launches.
+Calls the snippet never claims are cancelled when the snippet finishes successfully. A snippet that fails before it
+runs (a syntax or type error) keeps its launches so the retry can claim them; whatever the
+retry leaves unclaimed is cancelled when the following model step starts.
+
+Instead of naming tools, pass `speculate='declared'` to trust what the tools say about
+themselves: tools marked `Tool(..., metadata={'read_only': True})`, and MCP tools whose
+server publishes the `readOnlyHint` annotation. Idempotence is not enough, an idempotent
+delete still deletes, so `idempotent` declarations do not count. A declaration is the tool
+author's claim, not a proof, so `'declared'` extends the same trust to authors that an
+explicit list places in you.
+
+```python
+from pydantic_ai import Agent, Tool
+from pydantic_ai_harness import CodeMode
+
+
+def search(query: str) -> str:
+    """Look something up."""
+    return f'results for {query}'
+
+
+agent = Agent(
+    'openai:gpt-5.6-sol',
+    capabilities=[CodeMode(speculate='declared')],
+    tools=[Tool(search, metadata={'read_only': True})],
+)
+```
+
+### Understand execution order
+
+At snippet execution, Code Mode also scans for eligible literal calls not already in flight,
+subject to the launch limit and ordering barriers. Those calls can overlap instead of waiting
+for each `await` in turn. Eligible calls in both arms of an `if`/`else` can start; the taken
+arm claims its result and the other launch is discarded.
+
+Lookahead stops at a known tool call that is not eligible, including a `sequential` tool.
+For example, if `update_record` is not eligible and `search` is eligible:
+
+```python {test="skip"}
+await update_record(key='status', value='ready')
+await search(query='status')  # Runs after the update, not speculatively ahead of it.
+```
+
+To overlap an earlier blocking read with later calls, that read must also be eligible.
+Streamed `run_code` parts following another model tool call wait for normal dispatch.
+Eligibility is a trust decision, not an analysis of arbitrary Python side effects.
+
+Keep these limitations in mind:
+
+- Only calls with literal keyword arguments can start early. A call whose argument comes
+  from an earlier statement waits for that statement.
+- Calls are found in the streamed text, so a call spelled inside a string literal or a
+  comment can start too. It is discarded when the snippet finishes.
+- `sequential` tools never speculate, and nothing speculates when the run's parallel
+  execution mode is `sequential`.
+- Hooks on a speculated tool run when it starts, not when the snippet claims it. Hooks,
+  approval, and guardrails on `run_code` itself run only after the model has finished writing
+  the call, so they cannot stop a call that has already started early; this is the same
+  contract as eager mode.
+- At most `max_tool_calls` calls (and never more than 32) start early per `run_code` call;
+  later ones run cold. This speculative allowance is separate from the snippet's dispatch
+  budget: unclaimed launches are extra work, not a reservation against `max_tool_calls`.
+- Under a `tool_calls_limit`, a call counts toward the limit from the moment it starts early,
+  including one the snippet never claims. A launch the limit refused runs cold if the snippet
+  asks for it.
+- Speculated tools must cooperate with asyncio cancellation. Cleanup requests cancellation
+  and waits up to five seconds per streamed call, then stops waiting. A tool that suppresses
+  cancellation can outlive the run; this timeout does not forcibly stop its work.
+- Enabling `speculate` puts runs in streaming mode, and the option is disabled under durable
+  execution such as Temporal or DBOS.
+
+`speculate` composes with `eager=True`: eager execution runs the statements the model has
+finished writing, and speculation starts the calls it has not reached yet (branch arms, calls
+after a slow statement). Statements that eager mode runs claim those launches too.
+
+### Check whether speculation helps
+
+`CodeMode.speculation_stats` is `None` when speculation is disabled. When enabled, its counters
+accumulate across runs using that capability instance; take before/after snapshots for a
+per-run comparison. Successful `run_code` returns can also carry a `speculation` entry in
+history-only metadata, alongside `tool_calls` and `tool_returns`. Model-visible content is unchanged.
+
+| Metric | Scope | Meaning |
+| --- | --- | --- |
+| `launched` | Capability instance | Calls started speculatively, during streaming or execution. |
+| `adopted` | Capability instance | Speculative outcomes consumed by actual dispatches, including tool errors. |
+| `evicted` | Capability instance | Unclaimed launches discarded or sent a cancellation request. |
+| `hits` | `run_code` return | Dispatches that consumed a speculative outcome. |
+| `misses` | `run_code` return | Dispatches to eligible tools that found no matching launch and ran normally. |
+| `wasted` | `run_code` return | Unclaimed launches discarded at this call's successful completion. |
+| `hidden_ms` | `run_code` return | Sum of launch-to-settlement durations for adopted calls. |
+
+`hidden_ms` is **not measured end-to-end time saved**: calls can overlap, and it includes time
+spent waiting for a launch that was still running when claimed. Compare total run latency and
+external request cost with speculation on and off. Neither `evicted` nor `wasted` proves that
+an unused call completed, stopped, or avoided its cost.
+
+The lifecycle is also emitted as
+[capability events](https://pydantic.dev/docs/ai/core-concepts/hooks/) in the `code_mode`
+namespace, so UIs and other capabilities can follow it live from the run's event stream:
+`SpeculativeCodeUpdateEvent` (the decoded snippet so far, with its closed-statement
+boundary), `SpeculativeCallLaunchedEvent` (with the launching statement's line span and a
+`phase` of `streaming` or `execution`), `SpeculativeCallSettledEvent` (only while the stream
+is still flowing; a call that finishes later reports its state on its claimed or evicted
+event instead), and, once the snippet runs, `SpeculativeCallClaimedEvent`,
+`SpeculativeCallMissedEvent`, and `SpeculativeCallEvictedEvent`.
+
+### Why isn't a call speculating?
+
+- Is the tool registered and exposed inside `run_code`, rather than kept native?
+- Is its original tool name allowlisted, or does it carry a trusted read-only declaration?
+- Does the generated call use literal keyword arguments rather than variables or positional arguments?
+- Does an earlier non-eligible tool call block lookahead, or an earlier model tool call defer it?
+- Is the tool marked `sequential`, or is the run using global sequential execution?
+- Is durable execution active, or has the per-call speculative launch limit been reached?
+
+If these checks pass, inspect the generated code and launch events. Oversized streamed arguments
+and exhausted parser-work budgets also stop stream scanning; speculation is an optimization,
+not a guarantee that every eligible call starts early.
+
+## Remote workers over WebSockets
+
+Set `monty_sandbox_url` to run sandboxed code on a remote Monty worker instead of a local
+subprocess:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai_harness import CodeMode
+
+agent = Agent(
+    'anthropic:claude-sonnet-4-6',
+    capabilities=[CodeMode(monty_sandbox_url='wss://sandbox.example.com/monty')],
+)
+```
+
+The URL points to a server that connects each WebSocket to one Monty worker, such as
+[Full Monty](https://pydantic.dev/docs/monty/commercial-support/server/). Use `wss://` unless the
+server is on a network you trust. The connection carries the tool calls your agent executes and
+their results, so anyone who can intercept it can choose what your tools run.
+
+Only code execution moves to the worker. Your tools, `mount` directories, `os_access`, and `print`
+output are still handled by the agent's process, and REPL state persists across `run_code` calls
+as it does locally. Eager execution, speculation, resource limits, and Temporal work the same way.
+The connection gives up when the worker has not answered within `max_duration_secs` plus 10 seconds,
+counted from each point the snippet starts or resumes after a tool call.
+With no duration limit (`resource_limits='unlimited'`, or inside a Temporal workflow), a server
+that stops responding is waited on indefinitely.
 
 ## Temporal durability
 
 Install both integrations:
 
+uv:
+
 ```bash
 uv add "pydantic-ai-harness[codemode,temporal]"
+```
+
+pip:
+
+```bash
+pip install "pydantic-ai-harness[codemode,temporal]"
 ```
 
 Construct the named agent and its stable-ID toolsets outside the workflow, then attach
@@ -267,6 +619,8 @@ either `__pydantic_ai_agents__` or `AgentPlugin`.
 
 `PydanticAIPlugin` passes `pydantic_monty` through Temporal's workflow sandbox. This makes Monty
 runnable there, but `run_code` still executes in workflow code and is re-executed during replay.
+This works with local workers and with `monty_sandbox_url`. With a remote worker, replay connects
+to the worker again, so it must be reachable whenever the workflow replays.
 Model requests and, by default, nested tool calls cross Temporal activity boundaries;
 `asyncio.gather` can schedule nested tool activities concurrently. The REPL is process-local state
 for one agent run, not durable storage. Replay reconstructs it by running the recorded snippets
@@ -278,7 +632,11 @@ workflow schedules and cause a `NondeterminismError`. Put external reads, writes
 other side effects in wrapped tools so Temporal records them as activities. Replay may not flag
 changed arguments when the same activity remains at the same history position, so replay validation
 is not a substitute for this boundary. Temporal activity timeouts apply to nested tools, not pure
-computation inside `run_code`; move time-bounded computation behind an activity.
+computation inside `run_code`. The workflow waits while the sandbox computes, and Temporal fails a
+workflow task that does not yield within 2 seconds, so move heavier computation into a tool.
+Clock, environment, and randomness calls reach `os_access` on the workflow's own thread, so a
+handler can answer `datetime.now()` with `workflow.now()` and stay replay-safe. File calls are
+answered by Monty from the mounts first and reach the handler on another thread.
 
 ## Observability
 
@@ -302,11 +660,49 @@ result = agent.run_sync("What's the weather in Paris?")
 
 for msg in result.all_messages():
     for part in msg.parts:
-        if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code':
+        if isinstance(part, ToolReturnPart) and part.tool_kind == 'code_mode.run_code':
             metadata = part.metadata or {}
             tool_calls = metadata['tool_calls']      # dict[str, ToolCallPart]
             tool_returns = metadata['tool_returns']  # dict[str, ToolReturnPart]
 ```
+
+## Recognizing `run_code` calls
+
+The `run_code` tool declares the `'code_mode.run_code'` [tool kind](https://pydantic.dev/docs/ai/tools-toolsets/tools-advanced/#typed-tool-parts), so its call parts are promoted to `RunCodeCallPart` (from `pydantic_ai_harness.code_mode`). A hook or history processor can recognize them with `isinstance` instead of matching the tool's name, and read the submitted code from `code` (or all its arguments, validated as `RunCodeArgs`, from `typed_args`):
+
+```python
+from dataclasses import dataclass, field
+from typing import Any
+
+from pydantic_ai import Agent, RunContext, ToolDefinition
+from pydantic_ai.capabilities import AbstractCapability, ValidatedToolArgs, WrapToolExecuteHandler
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai_harness import CodeMode
+from pydantic_ai_harness.code_mode import RunCodeCallPart
+
+
+@dataclass
+class RecordSnippets(AbstractCapability[Any]):
+    snippets: list[str] = field(default_factory=list)
+
+    async def wrap_tool_execute(
+        self,
+        ctx: RunContext[Any],
+        *,
+        call: ToolCallPart,
+        tool_def: ToolDefinition,
+        args: ValidatedToolArgs,
+        handler: WrapToolExecuteHandler,
+    ) -> Any:
+        if isinstance(call, RunCodeCallPart) and call.code is not None:
+            self.snippets.append(call.code)
+        return await handler(args)
+
+
+agent = Agent('anthropic:claude-sonnet-4-6', capabilities=[CodeMode(), RecordSnippets()])
+```
+
+`run_code` calls recorded before `CodeMode` declared this kind load as plain `ToolCallPart`s. `ToolCallPart.narrow_type(part, tool_kind='code_mode.run_code')` promotes one.
 
 ## Filesystem and OS access
 
@@ -317,6 +713,11 @@ controlled filesystem, environment, or clock behavior.
 a dataset you've dropped in a folder and writing a report back, editing a checkout, or processing a
 batch of documents. Sandboxed `pathlib` code reads and writes under the mounted path. (For
 environment variables or the clock, use `os_access` instead.)
+
+Mounts are directories on the machine running the agent, not the run's workspace. With a remote
+sandbox such as `ModalSandbox`, `Shell` and `FileSystem` act in the sandbox while mounted `pathlib`
+code still reads and writes the host. Use the workspace tools for files the model shares with its
+commands.
 
 ```python
 from pydantic_monty import MountDir
@@ -345,8 +746,8 @@ CodeMode(os_access=OSAccess(environ={'API_BASE': 'https://api.example.com'}))
 allowed_env = {'API_KEY': 'sk-...'}
 
 
-def my_os(fn, args, kwargs):
-    if fn == 'os.getenv':
+def my_os(*, name, args, kwargs, **_):
+    if name == 'os.getenv':
         # Answer the call: allow-listed keys resolve, every other key reads back
         # as None -- absent, exactly like a real unset variable.
         return allowed_env.get(args[0])
@@ -356,6 +757,9 @@ def my_os(fn, args, kwargs):
 
 CodeMode(os_access=my_os)
 ```
+
+The callback takes keyword arguments and may be `async`. The older positional form, `my_os(name, args, kwargs)`,
+still works but is deprecated and will be removed in the next breaking release.
 
 Your callback's return value decides the call's fate, and the two outcomes are easy to confuse:
 
@@ -383,13 +787,16 @@ do **not** reach the host. Pass `mode='read-write'` when later calls need to rea
 Code runs inside [Monty](https://github.com/pydantic/monty), a sandboxed Python subset. Key restrictions:
 
 - No third-party imports (allowed stdlib: `sys`, `typing`, `asyncio`, `math`, `json`, `re`,
-  `unicodedata`, `datetime`, `os`, `pathlib`)
+  `unicodedata`, `datetime`, `time`, `random`, `os`, `pathlib`, `collections`, `itertools`,
+  `functools`, `dataclasses`, `copy`, `base64`, `binascii`)
 - `asyncio.gather(...)` accepts positional awaitables but no keyword arguments; other task creation
   and wait APIs are unavailable
-- No wall-clock or timing primitives by default (`asyncio.sleep`, `datetime.datetime.now()`, `datetime.date.today()`, `time`) -- `datetime.datetime.now()`/`datetime.date.today()` become available when an `os_access` handler implements them (the built-in `OSAccess` does); `asyncio.sleep`/`time` never do
+- No clock or randomness by default (`datetime.datetime.now()`, `datetime.date.today()`, `time.time()`, unseeded `random`) -- they become available when an `os_access` handler implements them (the built-in `OSAccess` does); `time.sleep` and `asyncio.sleep` really wait, up to the allowance described under resource limits; inside a Temporal workflow a sleep is a durable timer
 - No `import *`
 - Filesystem I/O needs an `os_access` handler or a `mount`; `os.getenv`/`os.environ` need an `os_access` handler
 - Tools requiring approval or with deferred (`CallDeferred`) execution are sandboxed like any other tool; without a `HandleDeferredToolCalls` (or equivalent) capability on the agent to resolve them inline, calling one from `run_code` raises an error that surfaces to the model as a retry
+- Tool results reach the sandbox in the JSON shape their generated stub declares, since the stub is derived from the tool's JSON schema: `Decimal`, `UUID` and `datetime` arrive as strings, and mapping keys are stringified, so a `dict[int, str]` of `{1: 'a'}` arrives as `{'1': 'a'}`. `bytes` and `bytearray` are the exception: Monty carries binary natively, so they cross unchanged even though the stub declares `str` for them
+- A tool without a return schema is still callable, but its generated signature shows `-> Any`, so the model has to guess the result's shape. `CodeMode` names such tools in one `CodeModeReturnSchemaWarning` (a `UserWarning` subclass) per run. Give a function tool a return annotation, or have your MCP server declare an `outputSchema`; when the server is not yours, silence just this category with `warnings.filterwarnings('ignore', category=CodeModeReturnSchemaWarning)`
 
 ## API
 
@@ -406,6 +813,8 @@ CodeMode(
     os_access=None,       # OS behavior; custom handlers may expose host resources
     mount=None,           # host directories to share with the sandbox
     resource_limits=None, # sandbox time and memory caps; 'unlimited' removes them
+    monty_sandbox_url=None, # ws:// or wss:// URL of a remote Monty worker server
+    repl_store=None,      # keep the run_code REPL across runs (CodeModeReplStore)
     dynamic_catalog=False,
 )
 ```

@@ -21,6 +21,7 @@ runs `temporalite` automatically.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import subprocess
 import sys
@@ -31,14 +32,10 @@ from typing import Any
 import pytest
 
 try:
-    from pydantic_ai.durable_exec.temporal import (
-        AgentPlugin,
-        PydanticAIPlugin,
-        TemporalDurability,
-    )
     from temporalio import workflow
-    from temporalio.client import Client
+    from temporalio.client import Client, WorkflowFailureError
     from temporalio.common import RetryPolicy
+    from temporalio.exceptions import ApplicationError
     from temporalio.testing import WorkflowEnvironment
     from temporalio.worker import Replayer, Worker
     from temporalio.worker.workflow_sandbox import (
@@ -47,19 +44,31 @@ try:
         SandboxRestrictions,
     )
     from temporalio.workflow import ActivityConfig
+
+    from pydantic_ai.durable_exec.temporal import (
+        AgentPlugin,
+        PydanticAIPlugin,
+        TemporalDurability,
+    )
 except ImportError:  # pragma: lax no cover
     pytest.skip('temporalio not installed', allow_module_level=True)
 
 from pydantic_ai import Agent, ToolDefinition
-from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.exceptions import UsageLimitExceeded
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.toolsets.function import FunctionToolset
-
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness import CodeMode
+from tests.harness._temporal import ignore_source_reads_left_open
+from tests.harness.code_mode.conftest import websocket_relay_server
+from tests.temporal_utils import temporal_dev_server_cache_dir
 
-pytestmark = pytest.mark.anyio
+pytestmark = [pytest.mark.temporal, pytest.mark.xdist_group(name='harness-temporal'), ignore_source_reads_left_open]
 
 TEMPORAL_PORT = 7244  # avoid conflict with other test suites
+# Fixed because the agent below is built at import time, before any fixture runs.
+MONTY_RELAY_PORT = 7246
 TASK_QUEUE = 'pydantic-ai-harness-code-mode-queue'
 BASE_ACTIVITY_CONFIG = ActivityConfig(
     start_to_close_timeout=timedelta(seconds=60),
@@ -88,12 +97,6 @@ def _workflow_runner() -> SandboxedWorkflowRunner:
 
 
 @pytest.fixture(scope='module')
-def anyio_backend() -> str:
-    """Temporal's Python SDK runs on asyncio."""
-    return 'asyncio'
-
-
-@pytest.fixture(scope='module')
 async def temporal_env() -> AsyncIterator[WorkflowEnvironment]:
     async with await WorkflowEnvironment.start_local(  # pyright: ignore[reportUnknownMemberType]
         port=TEMPORAL_PORT,
@@ -101,6 +104,7 @@ async def temporal_env() -> AsyncIterator[WorkflowEnvironment]:
             '--dynamic-config-value',
             'frontend.enableServerVersionCheck=false',
         ],
+        download_dest_dir=temporal_dev_server_cache_dir(),
     ) as env:
         yield env
 
@@ -111,6 +115,13 @@ async def client(temporal_env: WorkflowEnvironment) -> Client:
         f'localhost:{TEMPORAL_PORT}',
         plugins=[PydanticAIPlugin()],
     )
+
+
+@pytest.fixture
+async def monty_relay() -> AsyncIterator[None]:  # pragma: lax no cover -- only the skipped test uses it
+    """Serve remote Monty workers on the port `remote_code_mode_agent` is configured with."""
+    async with websocket_relay_server(MONTY_RELAY_PORT):
+        yield
 
 
 # ---------------------------------------------------------------------------
@@ -145,12 +156,19 @@ def _code_mode_model(messages: list[ModelRequest | ModelResponse], info: AgentIn
     if len(returns) == 2:
         return ModelResponse(parts=[TextPart(content=f'done: {returns[-1].content}')])
 
+    code = 'result = await add(a=3, b=4)\nresult'
+    if any(
+        isinstance(part, UserPromptPart) and part.content == 'Gather two additions'
+        for message in messages
+        for part in message.parts
+    ):
+        code = 'import asyncio\nawait asyncio.gather(add(a=3, b=4), add(a=5, b=6))'
     # First call -- emit run_code.
     return ModelResponse(
         parts=[
             ToolCallPart(
                 tool_name='run_code',
-                args={'code': 'result = await add(a=3, b=4)\nresult'},
+                args={'code': code},
                 tool_call_id='test_tc_1',
             )
         ]
@@ -165,11 +183,59 @@ code_mode_agent = Agent(
 )
 
 
+# Set by the workflow and read by `os_access`, which runs on the workflow's own thread.
+_request_id: contextvars.ContextVar[str] = contextvars.ContextVar('request_id', default='unset')
+
+
+# Only the skipped relay test runs Code Mode with this `os_access` (#8824).
+def _workflow_os(
+    *, name: str, args: tuple[object, ...], kwargs: dict[str, object], **_: object
+) -> object:  # pragma: lax no cover
+    if name == 'datetime.now':
+        # Raises "Not in workflow event loop" anywhere but the workflow's own thread.
+        return workflow.now()
+    return _request_id.get()
+
+
+# Only the skipped relay test uses this model (#8824).
+def _remote_code_mode_model(
+    messages: list[ModelRequest | ModelResponse], info: AgentInfo
+) -> ModelResponse:  # pragma: lax no cover
+    """Model that adds with a tool, sleeps, and reads the workflow's contextvar through `os_access`."""
+    returns = [
+        part
+        for msg in messages
+        if isinstance(msg, ModelRequest)
+        for part in msg.parts
+        if isinstance(part, ToolReturnPart) and part.tool_name == 'run_code'
+    ]
+    if returns:
+        return ModelResponse(parts=[TextPart(content=f'done: {returns[-1].content}')])
+    # The 31 s sleep is one second past the default allowance, so it is refused without waiting.
+    code = (
+        'import asyncio, datetime, os\ntotal = await add(a=3, b=4)\nawait asyncio.sleep(0.1)\n'
+        'try:\n    await asyncio.sleep(31)\n    capped = "uncapped"\nexcept TimeoutError:\n    capped = "capped"\n'
+        'f\'{total} {os.getenv("REQUEST_ID")} {capped} {datetime.datetime.now().year > 2000}\''
+    )
+    return ModelResponse(parts=[ToolCallPart(tool_name='run_code', args={'code': code}, tool_call_id='remote_tc_1')])
+
+
+remote_code_mode_agent = Agent(
+    FunctionModel(_remote_code_mode_model),
+    name='code_mode_temporal_remote_agent',
+    toolsets=[FunctionToolset(tools=[add], id='math')],
+    capabilities=[
+        CodeMode(monty_sandbox_url=f'ws://127.0.0.1:{MONTY_RELAY_PORT}', os_access=_workflow_os),
+        TemporalDurability(activity_config=BASE_ACTIVITY_CONFIG),
+    ],
+)
+
+
 @workflow.defn
 class CodeModeWorkflow:
     @workflow.run
-    async def run(self, prompt: str) -> dict[str, Any]:
-        result = await code_mode_agent.run(prompt)
+    async def run(self, prompt: str, tool_calls_limit: int | None = None) -> dict[str, Any]:
+        result = await code_mode_agent.run(prompt, usage_limits=UsageLimits(tool_calls_limit=tool_calls_limit))
         return {
             'output': str(result.output),
             'messages': result.all_messages_json().decode(),
@@ -187,6 +253,17 @@ class SandboxRestrictionWorkflow:
         except RestrictedWorkflowAccessError as e:
             return e.qualified_name
         return 'subprocess was allowed'  # pragma: no cover
+
+
+@workflow.defn
+class RemoteCodeModeWorkflow:
+    """`CodeModeWorkflow` against remote workers reached over `monty_sandbox_url`."""
+
+    @workflow.run
+    async def run(self, prompt: str) -> str:
+        _request_id.set('req-42')  # pragma: no cover
+        result = await remote_code_mode_agent.run(prompt)  # pragma: no cover
+        return str(result.output)  # pragma: no cover
 
 
 # ---------------------------------------------------------------------------
@@ -293,6 +370,76 @@ async def test_code_mode_runs_in_temporal_workflow(client: Client) -> None:
     history = await client.get_workflow_handle(workflow_id).fetch_history()
     replay_result = await Replayer(
         workflows=[CodeModeWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=_workflow_runner(),
+    ).replay_workflow(history)
+    assert replay_result.replay_failure is None
+
+
+@pytest.mark.parametrize(
+    'prompt,limit', [('Calculate 3 + 4', 1), ('Gather two additions', 2)], ids=['sequential', 'gather']
+)
+async def test_tool_calls_limit_fails_and_replays(client: Client, prompt: str, limit: int) -> None:
+    workflow_id = f'test_code_mode_temporal_tool_calls_limit_{limit}'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[CodeModeWorkflow],
+        plugins=[AgentPlugin(code_mode_agent)],
+        workflow_runner=_workflow_runner(),
+    ):
+        with pytest.raises(WorkflowFailureError) as exc_info:
+            await client.execute_workflow(
+                CodeModeWorkflow.run,
+                args=[prompt, limit],
+                id=workflow_id,
+                task_queue=TASK_QUEUE,
+            )
+
+    cause = exc_info.value.__cause__
+    assert isinstance(cause, ApplicationError)
+    assert cause.type == UsageLimitExceeded.__name__
+    assert f'tool_calls_limit of {limit} (tool_calls={limit + 1})' in cause.message
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    replay_result = await Replayer(
+        workflows=[CodeModeWorkflow],
+        plugins=[PydanticAIPlugin()],
+        workflow_runner=_workflow_runner(),
+    ).replay_workflow(history)
+    assert replay_result.replay_failure is None
+
+
+@pytest.mark.skip(reason='Hangs intermittently in CI: https://github.com/pydantic/pydantic-ai/issues/8824')
+@pytest.mark.usefixtures('monty_relay')
+async def test_code_mode_runs_over_websocket_in_temporal_workflow(client: Client) -> None:
+    """Remote workers run and replay in a workflow like local ones do.
+
+    Every Monty call inside a workflow goes through the blocking portal, so this covers that
+    path for both bindings, including `os_access` seeing the workflow's contextvars, and a
+    sandbox sleep becoming a durable timer rather than blocking the workflow, still capped by the
+    `max_duration_secs` allowance even though the execution-time limit is off in a workflow.
+    """
+    workflow_id = 'test_code_mode_temporal_remote_1'
+    async with Worker(
+        client,
+        task_queue=TASK_QUEUE,
+        workflows=[RemoteCodeModeWorkflow],
+        plugins=[AgentPlugin(remote_code_mode_agent)],
+        workflow_runner=_workflow_runner(),
+    ):
+        output = await client.execute_workflow(
+            RemoteCodeModeWorkflow.run,
+            args=['Calculate 3 + 4'],
+            id=workflow_id,
+            task_queue=TASK_QUEUE,
+        )
+    assert output == 'done: 7 req-42 capped True'
+
+    history = await client.get_workflow_handle(workflow_id).fetch_history()
+    assert any(e.HasField('timer_started_event_attributes') for e in history.events)
+    replay_result = await Replayer(
+        workflows=[RemoteCodeModeWorkflow],
         plugins=[PydanticAIPlugin()],
         workflow_runner=_workflow_runner(),
     ).replay_workflow(history)

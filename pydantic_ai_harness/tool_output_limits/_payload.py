@@ -12,13 +12,15 @@ from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
 from typing import TypeGuard
 
-from pydantic_ai.messages import ModelMessage, ModelRequest, SystemPromptPart
-from pydantic_core import to_json
+from pydantic_core import PydanticSerializationError, to_json
 
+from pydantic_ai.messages import ModelMessage, ModelRequest, SystemPromptPart
+from pydantic_ai_harness._output import truncate_tail
 from pydantic_ai_harness.compaction._shared import estimate_token_count
 
 
-class TruncationStrategy(str, Enum):
+# Preserve string formatting of existing public enum members.
+class TruncationStrategy(str, Enum):  # noqa: UP042
     """Which end(s) of an oversized text to keep when truncating."""
 
     head = 'head'
@@ -46,6 +48,19 @@ def is_binary(value: object) -> bool:
     return isinstance(value, (bytes, bytearray, memoryview))
 
 
+def _json(value: object, *, indent: int | None = None, fallback: Callable[[object], object] | None = None) -> bytes:
+    """`to_json`, with every `bytes` leaf in base64 when one of them is not UTF-8.
+
+    `to_json` renders `bytes` as the text they decode to, so binary such as a file read in binary
+    mode or raw command output fails to serialize, and the exception would abort the run from the
+    after-hook. Base64 is how pydantic-ai encodes `bytes` in the tool returns it sends to the model.
+    """
+    try:
+        return to_json(value, indent=indent, fallback=fallback)
+    except PydanticSerializationError:
+        return to_json(value, indent=indent, fallback=fallback, bytes_mode='base64')
+
+
 def to_bytes(value: object) -> bytes:
     """Serialize any tool return value to the bytes that get spilled.
 
@@ -58,18 +73,20 @@ def to_bytes(value: object) -> bytes:
         return value.tobytes()
     if isinstance(value, (bytes, bytearray)):
         return bytes(value)
-    return to_json(value)
+    return _json(value, fallback=repr)
 
 
 def to_text(value: object) -> str:
     """Render a non-binary tool return value as the text used for measuring and truncating.
 
     Strings pass through; structured values become JSON (truncating JSON is lossy, so prefer
-    spill or summarize for them -- see the README).
+    spill or summarize for them -- see the README). Leaves with no JSON form (a `type`, a
+    function) render as their `repr`: an exception here would abort the run and lose the
+    tool's output, the same reason a failing `serializer` falls back instead of raising.
     """
     if isinstance(value, str):
         return value
-    return to_json(value).decode('utf-8', errors='replace')
+    return _json(value, fallback=repr).decode('utf-8', errors='replace')
 
 
 # A serializer callable for structured (non-string, non-binary) tool returns:
@@ -88,7 +105,7 @@ def indented_json(value: object) -> str:
     A spilled payload rendered this way can be paged and `pattern`-filtered by line
     through `read_tool_result`; compact JSON puts the whole value on one line.
     """
-    return to_json(value, indent=2).decode('utf-8', errors='replace').translate(_LINE_SEPARATOR_ESCAPES)
+    return _json(value, indent=2).decode('utf-8', errors='replace').translate(_LINE_SEPARATOR_ESCAPES)
 
 
 def json_lines(value: object) -> str:
@@ -100,7 +117,7 @@ def json_lines(value: object) -> str:
     `indented_json`.
     """
     if _is_text_sequence(value):
-        rendered = '\n'.join(to_json(item).decode('utf-8', errors='replace') for item in value)
+        rendered = '\n'.join(_json(item).decode('utf-8', errors='replace') for item in value)
         return rendered.translate(_LINE_SEPARATOR_ESCAPES)
     return indented_json(value)
 
@@ -146,26 +163,61 @@ def _sketch_sequence(items: Sequence[object]) -> str:
     return f'[{len(items)} items of {elem}]'
 
 
-def truncate_text(text: str, max_chars: int, strategy: TruncationStrategy) -> str:
-    """Cut `text` down to roughly `max_chars`, annotating what was removed.
+def _tail_line_start(text: str, count: int) -> int:
+    """Find the last N LF/CRLF lines without splitting the entire payload."""
+    end = len(text) - int(text.endswith('\n'))
+    for _ in range(count):
+        end = text.rfind('\n', 0, end)
+        if end < 0:
+            return 0
+    return end + 1
 
-    Returns `text` unchanged when it already fits.
+
+def truncate_text(text: str, max_chars: int, strategy: TruncationStrategy, *, keep_tail_lines: int = 0) -> str:
+    """Limit `text` to `max_chars`, including the truncation marker.
+
+    Omit the marker when it cannot fit alongside the retained content. Reserved tail
+    lines take priority over both the marker and the remaining content.
     """
+    if max_chars <= 0:
+        return ''
     total = len(text)
     if total <= max_chars:
         return text
-
-    if strategy is TruncationStrategy.head:
-        return f'{text[:max_chars]}\n\n[truncated: showing first {max_chars:,} of {total:,} chars]'
+    tail_chars = total - _tail_line_start(text, keep_tail_lines) if keep_tail_lines else 0
+    if tail_chars > max_chars:
+        return truncate_tail(text, max_chars)
+    if tail_chars == max_chars:
+        return text[-max_chars:]
     if strategy is TruncationStrategy.tail:
-        return f'[truncated: showing last {max_chars:,} of {total:,} chars]\n\n{text[-max_chars:]}'
+        truncated = truncate_tail(text, max_chars)
+        if tail_chars and not truncated.endswith(text[total - tail_chars :]):
+            return text[-max_chars:]
+        return truncated
 
-    head_chars = max_chars * 2 // 5
-    tail_chars = max_chars - head_chars
-    omitted = total - head_chars - tail_chars
-    return (
-        f'{text[:head_chars]}\n\n'
-        f'[truncated: {omitted:,} chars omitted from the middle; '
-        f'showing first {head_chars:,} + last {tail_chars:,} of {total:,} chars]\n\n'
-        f'{text[-tail_chars:]}'
-    )
+    return _truncate_head_and_tail(text, max_chars, strategy, tail_chars)
+
+
+def _truncate_head_and_tail(text: str, max_chars: int, strategy: TruncationStrategy, tail_chars: int) -> str:
+    total = len(text)
+    head_share = 5 if strategy is TruncationStrategy.head else 2
+
+    # Check each count: digit and thousands-separator changes can shorten the marker.
+    for retained in range(max_chars, max(1, tail_chars) - 1, -1):
+        head_chars = (retained - tail_chars) * head_share // 5
+        if strategy is TruncationStrategy.head and not tail_chars:
+            marker = f'\n\n[truncated: showing first {retained:,} of {total:,} chars]'
+        else:
+            marker = (
+                f'\n\n[truncated: {total - retained:,} chars omitted from the middle; '
+                f'showing first {head_chars:,} + last {retained - head_chars:,} of {total:,} chars]\n\n'
+            )
+        if retained + len(marker) <= max_chars:
+            break
+    else:
+        if tail_chars:
+            return text[-max_chars:]
+        retained, marker = max_chars, ''
+        head_chars = retained * head_share // 5
+
+    return text[:head_chars] + marker + text[total - (retained - head_chars) :]

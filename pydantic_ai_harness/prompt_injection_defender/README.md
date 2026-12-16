@@ -9,15 +9,23 @@ Results pass through unchanged by default. Set `block_high_risk=True` to replace
 result that the built-in defense rejects with a short notice. Use `on_detection`
 to observe flagged verdicts.
 
-[Source](https://github.com/pydantic/pydantic-ai-harness/tree/main/pydantic_ai_harness/prompt_injection_defender/)
+[Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/prompt_injection_defender/)
 
 > [!NOTE]
-> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://github.com/pydantic/pydantic-ai-harness#version-policy).
+> While Pydantic AI Harness is on 0.x releases, the API may change between minor releases; when it does, deprecation warnings and release-note migration guidance tell you (or your agent) exactly how to upgrade. See the [version policy](https://pydantic.dev/docs/ai/harness/#version-policy).
 
 ## Installation
 
+uv:
+
 ```bash
 uv add "pydantic-ai-harness[prompt-injection-defender]"
+```
+
+pip:
+
+```bash
+pip install "pydantic-ai-harness[prompt-injection-defender]"
 ```
 
 The capability requires Python 3.11 or newer. The base extra provides pattern
@@ -25,8 +33,16 @@ detection over recognized text fields, bare string results, and `ToolReturn`
 content. To classify text under other fields, install the ML extra and enable
 `semantic_detection`:
 
+uv:
+
 ```bash
 uv add "pydantic-ai-harness[prompt-injection-defender-ml]"
+```
+
+pip:
+
+```bash
+pip install "pydantic-ai-harness[prompt-injection-defender-ml]"
 ```
 
 ```python
@@ -63,7 +79,8 @@ replaces the rejected result before the model sees it.
 - `block_high_risk`: ask the built-in defense to reject detected high or critical
   risk results. The default is report-only.
 - `semantic_detection`: add local ML classification beyond known patterns. This
-  requires the `prompt-injection-defender-ml` extra.
+  requires the `prompt-injection-defender-ml` extra. On Python 3.15 that extra
+  installs pattern detection only, until ONNX Runtime publishes Python 3.15 wheels.
 - `tool_filter`: classify all tools, selected tool names, or tools accepted by a
   [`ToolSelector`](https://pydantic.dev/docs/ai/api/pydantic-ai/tools/#pydantic_ai.tools.ToolSelector).
 - `on_detection`: run a sync or async callback for each flagged verdict. A

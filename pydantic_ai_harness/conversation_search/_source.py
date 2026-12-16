@@ -13,7 +13,7 @@ originals, so reconciling each snapshot's carried-forward prefix against the
 accumulated history and excluding compaction artifacts recovers the durable record.
 The overlap is reconciled by sequence position, so byte-identical messages at
 distinct positions remain in the record. A substrate that keeps an append-only
-entry log (the session-tree direction of pydantic-ai-harness#321) can implement
+entry log (the session-tree direction of pydantic/pydantic-ai#9001) can implement
 `HistorySource` directly via replay and replace the adapter without touching the
 search layer.
 """
@@ -21,6 +21,7 @@ search layer.
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from typing import Protocol, runtime_checkable
 
 from pydantic_ai.messages import (
@@ -29,7 +30,6 @@ from pydantic_ai.messages import (
     ModelRequest,
     SystemPromptPart,
 )
-
 from pydantic_ai_harness.step_persistence import ContinuableSnapshot, RunRecord
 
 SUMMARY_PREFIX = 'Summary of previous conversation:\n\n'
@@ -79,7 +79,7 @@ class SnapshotStore(Protocol):
     `FileStepStore`, `SqliteStepStore`, and `MongoStepStore` all satisfy it.
     `list_snapshots` is not part of the `StepStore` protocol yet -- the shipped
     stores implement it as a plain method; promoting it into the protocol is
-    proposed alongside the session-tree evolution (pydantic-ai-harness#321).
+    proposed alongside the session-tree evolution (pydantic/pydantic-ai#9001).
     """
 
     async def list_runs(
@@ -92,6 +92,24 @@ class SnapshotStore(Protocol):
     async def list_snapshots(self, *, run_id: str) -> list[ContinuableSnapshot]: ...  # pragma: no cover
 
 
+def _canonical_message(message: ModelMessage) -> ModelMessage:
+    """Return a copy of `message` with framework-stamped fields cleared.
+
+    pydantic-ai stamps `timestamp`, `run_id`, and `conversation_id` onto a
+    message (and fills `instructions` on requests) after the boundary snapshot
+    that first carries it is serialized, so the same logical message has
+    different bytes before and after stamping. Clearing exactly those fields
+    makes the dedup key stable across the boundary; every other field keeps
+    participating in the key, so two genuinely distinct messages sharing parts
+    stay distinct.
+    """
+    if isinstance(message, ModelRequest):
+        return replace(message, timestamp=None, run_id=None, conversation_id=None, instructions=None)
+    # `ModelMessage` is exactly the `ModelRequest | ModelResponse` union, so any
+    # other message is a `ModelResponse`.
+    return replace(message, timestamp=None, run_id=None, conversation_id=None)
+
+
 def message_hash(message: ModelMessage) -> str:
     """Return a stable content hash of a single message.
 
@@ -99,9 +117,11 @@ def message_hash(message: ModelMessage) -> str:
     re-serialize the same growing history, and durable executors (Temporal, DBOS)
     re-instantiate messages between steps, so identity-based dedup would re-append.
     The hash is computed over `ModelMessagesTypeAdapter` bytes, so it is stable
-    across snapshot round-trips and replay.
+    across snapshot round-trips and replay. Framework-stamped metadata is cleared
+    first, see `_canonical_message`, so the overlap survives the stamping that
+    pydantic-ai applies after the boundary snapshot is saved.
     """
-    return hashlib.sha256(ModelMessagesTypeAdapter.dump_json([message])).hexdigest()
+    return hashlib.sha256(ModelMessagesTypeAdapter.dump_json([_canonical_message(message)])).hexdigest()
 
 
 def _overlap_length(history: list[str], snapshot: list[str]) -> int:
@@ -141,7 +161,7 @@ class SnapshotHistorySource:
         # third-party store can satisfy `StepStore` without it; without this
         # check the missing seam surfaces as an obscure `AttributeError` deep
         # inside a tool call.
-        if not isinstance(store, SnapshotStore):  # pyright: ignore[reportUnnecessaryIsInstance]
+        if not isinstance(store, SnapshotStore):
             raise TypeError(
                 f'{type(store).__name__} is not a supported search substrate: SnapshotHistorySource '
                 'needs a store providing both `list_runs` and `list_snapshots`. The shipped '

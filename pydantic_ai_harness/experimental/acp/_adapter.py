@@ -13,17 +13,19 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 from collections.abc import Callable, Hashable, Sequence
 from dataclasses import dataclass, field
 from inspect import isawaitable
-from typing import Generic, Literal
+from typing import Generic, Literal, cast
 from uuid import uuid4
 
 import acp
 import anyio
 from acp import schema
 from acp.interfaces import Client
-from pydantic_ai import DeferredToolRequests, DeferredToolResults, ToolDenied, UsageLimitExceeded
+
+from pydantic_ai import DeferredToolRequests, DeferredToolResults, ToolDenied, UsageLimitExceeded, capture_run_messages
 from pydantic_ai.agent import AbstractAgent
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -31,6 +33,7 @@ from pydantic_ai.messages import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelMessage,
+    ModelResponse,
     PartDeltaEvent,
     PartStartEvent,
     RetryPromptPart,
@@ -39,15 +42,15 @@ from pydantic_ai.messages import (
     ThinkingPart,
     ThinkingPartDelta,
     ToolCallPart,
+    ToolReturnPart,
     UserContent,
 )
 from pydantic_ai.models import KnownModelName, Model, known_model_names
 from pydantic_ai.output import OutputDataT
 from pydantic_ai.run import AgentRunResultEvent
 from pydantic_ai.tools import AgentDepsT
-from pydantic_ai.toolsets import AbstractToolset, FunctionToolset
+from pydantic_ai.toolsets import AbstractToolset, AgentToolset, FunctionToolset
 from pydantic_ai.usage import RunUsage, UsageLimits
-
 from pydantic_ai_harness.experimental.acp._content import PromptContentBlock, prompt_blocks_to_user_content
 from pydantic_ai_harness.experimental.acp._permission import (
     PermissionPolicy,
@@ -98,15 +101,68 @@ def _finish_reason_to_stop_reason(finish_reason: FinishReason | None) -> schema.
     return 'end_turn'
 
 
+_USAGE_LIMIT_STOP_REASONS: dict[str, schema.StopReason] = {
+    'request_limit': 'max_turn_requests',
+    'tool_calls_limit': 'max_turn_requests',
+    'input_tokens_limit': 'max_tokens',
+    'output_tokens_limit': 'max_tokens',
+    'total_tokens_limit': 'max_tokens',
+    'per_request_input_tokens_limit': 'max_tokens',
+    # ACP has no budget stop reason; a cost ceiling bounds how much work the turn may do.
+    'cost_limit': 'max_turn_requests',
+}
+"""The ACP stop reason for each `UsageLimits` field, keyed by the field name its exception names."""
+
+_USAGE_LIMIT_NAME = re.compile(rf'\b({"|".join(_USAGE_LIMIT_STOP_REASONS)})\b')
+
+
 def _usage_limit_stop_reason(exc: UsageLimitExceeded) -> schema.StopReason:
     """Map a run's exceeded usage limit to the ACP stop reason ending the turn.
 
-    Token-based limits report `max_tokens`; the request/tool-call count limits report
-    `max_turn_requests`. The exception carries no structured detail, so this reads its message; an
-    unrecognized wording falls back to `max_turn_requests` (the limit pydantic-ai's default
-    configuration can hit).
+    Token limits report `max_tokens`; the request, tool-call, and cost limits report
+    `max_turn_requests`. The exception carries no structured detail, so this finds the exceeded
+    `UsageLimits` field named in its message, matched as a whole identifier so
+    `input_tokens_limit` is not confused with `per_request_input_tokens_limit`. A message naming no
+    known field (a custom subclass such as a spend budget) falls back to `max_turn_requests`.
     """
-    return 'max_tokens' if 'tokens_limit' in str(exc) else 'max_turn_requests'
+    match = _USAGE_LIMIT_NAME.search(str(exc))
+    return _USAGE_LIMIT_STOP_REASONS[match.group(1)] if match else 'max_turn_requests'
+
+
+def _committable_history(messages: list[ModelMessage], ran_calls: set[str]) -> list[ModelMessage]:
+    """The history a turn ended by a usage limit commits: everything up to what actually happened.
+
+    Trailing messages are dropped, from the end, while they record nothing that took effect:
+
+    - a response whose tool calls never started (`tool_calls_limit` stops a batch before it runs);
+      committing it would also make the next prompt fail with "unprocessed tool calls";
+    - a request with no tool results, which the model never saw: a prompt refused before it was
+      sent (for example by `input_tokens_limit`), or the empty request a stopped batch leaves.
+      Resending it on the next turn would hit the same limit again.
+
+    A request interrupted while its calls were running is kept, so the next run marks those
+    calls as interrupted rather than pretending they never ran. `ran_calls` holds the ids of the
+    calls this turn started.
+    """
+    committed = list(messages)
+    while committed:
+        last = committed[-1]
+        if isinstance(last, ModelResponse):
+            if last.tool_calls and not any(call.tool_call_id in ran_calls for call in last.tool_calls):
+                committed.pop()
+                continue
+            break
+        if any(isinstance(part, ToolReturnPart | RetryPromptPart) and part.tool_name for part in last.parts):
+            break
+        previous = committed[-2] if len(committed) > 1 else None
+        if (
+            last.state == 'interrupted'
+            and isinstance(previous, ModelResponse)
+            and any(call.tool_call_id in ran_calls for call in previous.tool_calls)
+        ):
+            break
+        committed.pop()
+    return committed
 
 
 def _to_acp_usage(usage: RunUsage) -> schema.Usage:
@@ -131,13 +187,24 @@ class _TurnState:
     conn: Client
     session_id: str
     cwd: str
+    # Best-effort pre-run guess at which tools pause for approval (see `_approval_tool_names`):
+    # tools the static scan cannot see (per-run `for_run()` toolsets, callable `AgentToolset`
+    # arms, non-`FunctionToolset` toolsets) are initially announced as running and corrected to
+    # `pending` once the run reports which calls actually paused.
     approval_names: frozenset[str]
+    # Names the pre-run scan sees as *not* requiring approval. A call for one of these that still
+    # pauses must have raised `ApprovalRequired` from its body after starting, so it is announced
+    # `in_progress` and stays that way; the pending correction applies only to scan-invisible tools.
+    known_non_approval_names: frozenset[str] = frozenset()
     # Tool-call ids accumulated across the turn's approval-resume passes: `started` so a call
     # paused for approval is announced only once, `denied` so a rejected call's result is failed,
     # `resulted` so a cancelled turn can fail only the calls still left without a terminal status.
     started: set[str] = field(default_factory=set[str])
     denied: set[str] = field(default_factory=set[str])
     resulted: set[str] = field(default_factory=set[str])
+    # The status each announced tool call started with, keyed by tool call id, so `_resolve_approvals`
+    # can downgrade a call that paused for approval after being announced as already running.
+    announced_status: dict[str, schema.ToolCallStatus] = field(default_factory=dict[str, schema.ToolCallStatus])
     # The `session/update`s sent this turn; appended to the session transcript only on commit.
     updates: list[SessionUpdate] = field(default_factory=list[SessionUpdate])
 
@@ -200,8 +267,9 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             session_config: Optional factory called once per session with the client's
                 [`AcpSession`][pydantic_ai_harness.experimental.acp.AcpSession] setup (its `cwd`, MCP servers,
                 and capabilities). It returns an
-                [`AcpSessionConfig`][pydantic_ai_harness.experimental.acp.AcpSessionConfig] whose `deps` and
-                `toolsets` are applied to every run in that session. May be sync or async.
+                [`AcpSessionConfig`][pydantic_ai_harness.experimental.acp.AcpSessionConfig] whose `deps`,
+                `capabilities`, `toolsets`, and optional `workspace` are applied to every run in that session. May be
+                sync or async.
             permission_policy: Optional function deciding the scope under which an "always
                 allow"/"always reject" decision is remembered. Defaults to the exact call (tool
                 name plus arguments).
@@ -240,7 +308,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 A turn that resumes after a tool approval starts a fresh run, so the limits bound
                 each approval-to-approval segment, not the whole turn. An exceeded limit ends the
                 turn with a `max_tokens`/`max_turn_requests` stop reason, never a request error.
-                Defaults to Pydantic AI's own defaults (50 requests per run).
+                By default, no request limit is applied. Pass `UsageLimits` to bound requests,
+                tokens, tool calls, or cost.
         """
         self._agent = agent
         self._deps = deps
@@ -260,7 +329,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         self._session_store = session_store
         self._models: tuple[str, ...] = _all_known_model_names() if models == 'all' else tuple(models) if models else ()
         self._model_resolver = model_resolver
-        self._usage_limits = usage_limits
+        self._usage_limits = usage_limits if usage_limits is not None else UsageLimits(request_limit=None)
         self._client_capabilities: schema.ClientCapabilities | None = None
         self._conn: Client | None = None
         # All live sessions, keyed by session id. Each owns its own turn lock (the dispatcher
@@ -513,8 +582,8 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             except asyncio.CancelledError:
                 # `turn.done()` cannot fully prove the cancellation came from the turn: in the one
                 # tick between the turn completing and this coroutine resuming, a teardown cancel
-                # aimed at *this* handler is indistinguishable on 3.10 (3.11's `Task.cancelling()`
-                # would settle it). Accepted residual; every wider window is covered below.
+                # aimed at this handler is indistinguishable using `turn.done()`.
+                # Accepted residual; every wider window is covered below.
                 if turn.done() and state.cancel_requested:
                     return schema.PromptResponse(stop_reason='cancelled')
                 if state.cancel_requested:
@@ -570,7 +639,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             except (asyncio.CancelledError, _TurnCancelled):
                 # As in `prompt`, `turn.done()` is a heuristic with a one-tick residual: a
                 # teardown cancel landing between the turn completing and this resuming is
-                # swallowed here on 3.10. Accepted.
+                # swallowed here. Accepted.
                 if not turn.done():
                     raise
 
@@ -584,8 +653,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
 
         The response carries the ACP stop reason mapped from the final model response, plus the
         turn's total token usage (summed across every run pass, one per approval pause). A turn
-        ended by a usage limit rolls back like a cancellation, so its response omits usage while
-        still answering with the limit's `max_tokens`/`max_turn_requests` stop reason.
+        ended by a usage limit answers with the limit's `max_tokens`/`max_turn_requests` stop
+        reason and commits the messages exchanged before the limit, so the next turn knows which
+        tools already ran. Its usage covers the completed passes and every response the interrupted
+        pass received before the limit, including one the history leaves out because its tool
+        calls never ran: those tokens were spent.
         """
         conn = self._conn
         assert conn is not None
@@ -597,7 +669,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         run_input: list[UserContent] | None = user_content
         output_type = [self._agent.output_type, DeferredToolRequests]
         turn = _TurnState(
-            conn=conn, session_id=state.session_id, cwd=state.cwd, approval_names=self._approval_tool_names(config)
+            conn=conn,
+            session_id=state.session_id,
+            cwd=state.cwd,
+            approval_names=self._approval_tool_names(config),
+            known_non_approval_names=self._known_non_approval_names(config),
         )
         # Recorded for replay only, never sent live: the client renders its own prompt during
         # the turn, but `session/load` must rebuild the user side of the conversation too.
@@ -605,29 +681,34 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
         # persist its user message either.
         turn.updates.extend(acp.update_user_message(block) for block in prompt)
 
+        # The messages of the pass in flight, kept when a usage limit ends it (see below).
+        captured: list[ModelMessage] = []
         try:
             while True:
                 result = None
-                async with self._agent.run_stream_events(
-                    run_input,
-                    message_history=history,
-                    deferred_tool_results=deferred_results,
-                    output_type=output_type,
-                    deps=config.deps,
-                    toolsets=config.toolsets,
-                    # Per-run override for the client's model config choice; `None` uses the
-                    # agent's own model, never mutating the shared agent. A `model_resolver` (if
-                    # given) maps the advertised id to a pre-built `Model` for ids `infer_model`
-                    # can't parse.
-                    model=self._resolve_run_model(state.model),
-                    usage_limits=self._usage_limits,
-                ) as stream:
-                    event: AgentStreamEvent | AgentRunResultEvent[object]
-                    async for event in stream:
-                        if isinstance(event, AgentRunResultEvent):
-                            result = event.result
-                        else:
-                            await self._emit_event(turn, event)
+                with capture_run_messages() as captured:
+                    async with self._agent.run_stream_events(
+                        run_input,
+                        message_history=history,
+                        deferred_tool_results=deferred_results,
+                        output_type=output_type,
+                        deps=config.deps,
+                        capabilities=config.capabilities,
+                        toolsets=config.toolsets,
+                        workspace=config.workspace,
+                        # Per-run override for the client's model config choice; `None` uses the
+                        # agent's own model, never mutating the shared agent. A `model_resolver` (if
+                        # given) maps the advertised id to a pre-built `Model` for ids `infer_model`
+                        # can't parse.
+                        model=self._resolve_run_model(state.model),
+                        usage_limits=self._usage_limits,
+                    ) as stream:
+                        event: AgentStreamEvent | AgentRunResultEvent[object]
+                        async for event in stream:
+                            if isinstance(event, AgentRunResultEvent):
+                                result = event.result
+                            else:
+                                await self._emit_event(turn, event)
 
                 assert result is not None, 'run_stream_events always yields a final result event'
                 history = result.all_messages()
@@ -655,11 +736,18 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             raise
         except UsageLimitExceeded as exc:
             # ACP models a turn ending at a limit as a normal stop reason, not a request error.
-            # The raising run's partial messages are not retrievable, so nothing is committed --
-            # the turn rolls back to the prior state, like a cancellation, and the response must
-            # not report uncommitted usage.
-            await self._fail_outstanding_tool_calls(turn)
-            return schema.PromptResponse(stop_reason=_usage_limit_stop_reason(exc))
+            # Unlike a cancellation, the turn is committed up to the limit: its tools may already
+            # have edited files, and rolling the history back would leave the next turn unaware
+            # of those changes. The interrupted pass has no run result, so its usage is summed from
+            # the responses it got before the limit: those of a run the history does not yet hold.
+            await self._fail_outstanding_tool_calls(turn, record=True)
+            if captured:
+                earlier_runs = {message.run_id for message in history}
+                for message in captured:
+                    if isinstance(message, ModelResponse) and message.run_id not in earlier_runs:
+                        usage.incr(message.usage)
+                history = _committable_history(captured, turn.started)
+            stop_reason = _usage_limit_stop_reason(exc)
         except Exception:
             # The turn is failing with the error the client receives as the prompt's response;
             # close out its announced tool calls so they are not left rendering as running.
@@ -685,19 +773,20 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
                 stop_reason = 'cancelled'
         return schema.PromptResponse(stop_reason=stop_reason, usage=_to_acp_usage(usage))
 
-    async def _fail_outstanding_tool_calls(self, turn: _TurnState) -> None:
+    async def _fail_outstanding_tool_calls(self, turn: _TurnState, *, record: bool = False) -> None:
         """Drive every announced-but-unfinished tool call to a terminal `failed` status.
 
-        Called when a turn is cancelled, so a client does not keep rendering a `pending`/`in_progress`
-        tool call as running. Sent directly (not recorded for the transcript) and best-effort: the
-        connection may already be going away.
+        Called when a turn ends early, so a client does not keep rendering a `pending`/`in_progress`
+        tool call as running. Sent best-effort: the connection may already be going away. Recorded
+        for the transcript only when `record` is set, for a turn that is still committed (one ended
+        by a usage limit); a cancelled or failed turn's transcript is never persisted.
         """
         for tool_call_id in turn.started - turn.resulted:
+            update = acp.update_tool_call(tool_call_id=tool_call_id, status='failed')
+            if record:
+                turn.updates.append(update)
             with contextlib.suppress(Exception):
-                await turn.conn.session_update(
-                    session_id=turn.session_id,
-                    update=acp.update_tool_call(tool_call_id=tool_call_id, status='failed'),
-                )
+                await turn.conn.session_update(session_id=turn.session_id, update=update)
 
     async def _send_update(self, turn: _TurnState, update: SessionUpdate) -> None:
         """Send one `session/update` to the client, recording it for the transcript."""
@@ -749,7 +838,11 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             fields = self._tool_call_fields(call, turn.cwd, default_kind=None)
             # A call awaiting approval is not running yet: it starts `pending` and
             # `_resolve_approvals` promotes it once approved. Any other call is already executing.
+            # The pre-run scan cannot see every approval requirement (per-run `for_run()` toolsets,
+            # callable `AgentToolset` arms, non-`FunctionToolset` toolsets), so a call announced
+            # here may still pause: `_resolve_approvals` corrects it once the run reports so.
             status: schema.ToolCallStatus = 'pending' if call.tool_name in turn.approval_names else 'in_progress'
+            turn.announced_status[call.tool_call_id] = status
             await self._send_update(
                 turn,
                 acp.start_tool_call(
@@ -799,6 +892,16 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
 
         results = DeferredToolResults()
         for call in requests.approvals:
+            # A call announced `in_progress` that paused for approval never actually ran when its
+            # tool is invisible to the pre-run scan (a per-run `for_run()` toolset): correct it to
+            # `pending` before the decision so a client never renders a rejected call as if it had
+            # executed. A statically-known non-approval tool that pauses must have raised
+            # `ApprovalRequired` from its body after starting, so that one stays `in_progress`.
+            if (
+                turn.announced_status.get(call.tool_call_id) == 'in_progress'
+                and call.tool_name not in turn.known_non_approval_names
+            ):
+                await self._update_status(turn, call.tool_call_id, 'pending')
             # `args_as_dict()` canonicalizes the call's arguments to a dict: a model may deliver them
             # as a JSON string (the OpenAI default, and how streamed calls accumulate), and a raw
             # string would make the scope key sensitive to key order, defeating a remembered "always"
@@ -808,7 +911,7 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             )
             if scope in state.always_allow:
                 results.approvals[call.tool_call_id] = True
-                await self._mark_running(turn, call.tool_call_id)
+                await self._update_status(turn, call.tool_call_id, 'in_progress')
                 continue
             if scope in state.always_reject:
                 results.approvals[call.tool_call_id] = ToolDenied('Rejected by the client.')
@@ -821,24 +924,57 @@ class PydanticAIACPAgent(acp.Agent, Generic[AgentDepsT, OutputDataT]):
             if isinstance(decision, ToolDenied):
                 turn.denied.add(call.tool_call_id)
             else:
-                await self._mark_running(turn, call.tool_call_id)
+                await self._update_status(turn, call.tool_call_id, 'in_progress')
         return results
 
-    async def _mark_running(self, turn: _TurnState, tool_call_id: str) -> None:
-        """Promote an approved tool call from `pending` to `in_progress`, just before it executes."""
-        await self._send_update(turn, acp.update_tool_call(tool_call_id=tool_call_id, status='in_progress'))
+    async def _update_status(self, turn: _TurnState, tool_call_id: str, status: schema.ToolCallStatus) -> None:
+        """Move an announced tool call to `pending` or `in_progress` directly.
 
-    def _approval_tool_names(self, config: AcpSessionConfig[AgentDepsT]) -> frozenset[str]:
-        """Names of the tools that pause for the client's approval, announced `pending` in `_emit_event`.
+        `pending` downgrades a call announced as running that paused for approval after all;
+        `in_progress` promotes an approved call, just before it executes.
+        """
+        await self._send_update(turn, acp.update_tool_call(tool_call_id=tool_call_id, status=status))
 
-        Only `FunctionToolset`-held tools expose `requires_approval` without a live run context;
-        tools from other toolset types are treated as not requiring approval.
+    def _static_toolsets(self, config: AcpSessionConfig[AgentDepsT]) -> list[AbstractToolset[AgentDepsT]]:
+        """The toolsets visible without a live run context: agent, session, and statically-contributed.
+
+        A session capability is asked for its toolset the same way; the callable arm of the
+        `AgentToolset` it may return builds one per run, which needs a run context, so only a
+        toolset counts here.
         """
         toolsets: list[AbstractToolset[AgentDepsT]] = [*self._agent.toolsets, *(config.toolsets or [])]
+        for capability in config.capabilities or ():
+            contributed: AgentToolset[AgentDepsT] | None = capability.get_toolset()
+            if isinstance(contributed, AbstractToolset):
+                toolsets.append(cast(AbstractToolset[AgentDepsT], contributed))
+        return toolsets
+
+    def _approval_tool_names(self, config: AcpSessionConfig[AgentDepsT]) -> frozenset[str]:
+        """Best-effort pre-run guess at the tools that pause for the client's approval.
+
+        Only `FunctionToolset`-held tools expose `requires_approval` without a live run context;
+        tools from other toolset types are treated as not requiring approval. A capability that
+        builds its toolset per run is invisible to this scan, but a call to such a tool pauses
+        anyway (the run reports it in `DeferredToolRequests.approvals`), and `_resolve_approvals`
+        then corrects its announced status to `pending`.
+        """
         names: set[str] = set()
-        for toolset in toolsets:
+        for toolset in self._static_toolsets(config):
             if isinstance(toolset, FunctionToolset):
                 names.update(name for name, tool in toolset.tools.items() if tool.requires_approval)
+        return frozenset(names)
+
+    def _known_non_approval_names(self, config: AcpSessionConfig[AgentDepsT]) -> frozenset[str]:
+        """Names the pre-run scan sees as not requiring approval.
+
+        A call for one of these that pauses anyway must have raised `ApprovalRequired` from its
+        body after starting to execute, so its announced `in_progress` is kept and `_resolve_approvals`
+        corrects only scan-invisible tools.
+        """
+        names: set[str] = set()
+        for toolset in self._static_toolsets(config):
+            if isinstance(toolset, FunctionToolset):
+                names.update(name for name, tool in toolset.tools.items() if not tool.requires_approval)
         return frozenset(names)
 
     async def _request_permission(

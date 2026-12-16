@@ -10,7 +10,7 @@ This is the overflow-to-file follow-up the `compaction` README names as out of s
 moves large tool outputs *out* of the window at production time, rather than compressing or
 dropping context already inside it.
 
-[Source](https://github.com/pydantic/pydantic-ai-harness/tree/main/pydantic_ai_harness/tool_output_limits/)
+[Source](https://github.com/pydantic/pydantic-ai/tree/main/src/pydantic_ai_harness/pydantic_ai_harness/tool_output_limits/)
 
 ## The three modes
 
@@ -36,6 +36,15 @@ reduces both with the same band logic (they spill to distinct handles). Text `co
 reduced in place; non-text `content` (multimodal parts) that overflows is left unreduced with
 a `warnings.warn`, since it cannot be safely truncated.
 
+### `ToolReturn.metadata` is preserved
+
+Spill keys (`overflow_handle`, `overflow_bytes`, `overflow_content_handle`) live in
+`ToolReturn.metadata` alongside whatever the tool put there. A pre-existing mapping is copied
+in with stringified keys; a pre-existing non-mapping value (a string, a dataclass, anything
+that is not a `Mapping`) is kept under `original_metadata` rather than dropped. Either way the
+caller's own metadata survives a spill and is readable from `metadata` on the resulting
+`ToolReturnPart` after `Agent.run`.
+
 ## Bands: combine the modes
 
 Configure an ordered list of size `bands`. Each band is a `(over, action)` pair: when a
@@ -44,12 +53,14 @@ that fits wins; anything below the smallest threshold passes through.
 
 ```python
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import ToolOutputLimits
 from pydantic_ai_harness.tool_output_limits import Band, Spill, Summarize, Truncate
 
 agent = Agent(
-    'openai:gpt-4o',
+    'anthropic:claude-opus-5-5',
     capabilities=[
+        LocalWorkspace('.'),
         ToolOutputLimits(
             bands=[
                 Band(over=100_000, action=Spill()),       # huge: keep losslessly, read back on demand
@@ -71,9 +82,12 @@ returns untouched.
 ### Fallbacks with `then`
 
 Every action takes an optional `then`, applied when the action cannot run: a `Spill` whose
-store errors, a `Truncate` / `Summarize` on a binary payload, a `Summarize` whose model call
-raises. `then` chains, so `Summarize(then=Spill(then=Truncate()))` degrades summarize ->
-spill -> truncate.
+store errors (for example, the workspace is read-only), a `Truncate` / `Summarize` on a binary
+payload, a `Summarize` whose model call raises. `then` chains, so
+`Summarize(then=Spill(then=Truncate()))` degrades summarize -> spill -> truncate. Store and
+summarizer exceptions that would otherwise fall back silently are logged at `WARNING` on the
+`pydantic_ai_harness.tool_output_limits` logger, with the exception type and traceback, before
+the fallback runs.
 
 ### Per-tool overrides and filtering
 
@@ -82,12 +96,14 @@ spill -> truncate.
 
 ```python
 from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
 from pydantic_ai_harness import ToolOutputLimits
 from pydantic_ai_harness.tool_output_limits import Band, Truncate, TruncationStrategy
 
 agent = Agent(
-    'openai:gpt-4o',
+    'anthropic:claude-opus-5-5',
     capabilities=[
+        LocalWorkspace('.'),
         ToolOutputLimits(
             per_tool={
                 'read_file': [Band(over=8_000, action=Truncate(strategy=TruncationStrategy.head))],
@@ -99,13 +115,99 @@ agent = Agent(
 )
 ```
 
+### Prefer complete tail lines
+
+Set `Truncate(keep_tail_lines=N)` to reserve the final N lines before allocating the rest of
+the character budget. The default is zero, which leaves existing truncation behavior unchanged.
+
+```python
+from pydantic_ai_harness.tool_output_limits import Band, ToolOutputLimits, Truncate, TruncationStrategy
+
+truncate = Truncate(max_chars=4_000, strategy=TruncationStrategy.head, keep_tail_lines=2)
+limits = ToolOutputLimits(bands=[], per_tool={'run_command': [Band(over=4_000, action=truncate)]})
+```
+
+With `head`, the remaining content budget keeps the beginning of the output. With
+`head_tail`, it is split 2:3 between the beginning and the text immediately before the
+reserved lines. `tail` continues to keep the end. Markers and all retained characters count
+toward `max_chars`.
+
+The cap takes priority. If the requested lines exceed it, truncation falls back to the
+usual tail strategy; if they fit but a full marker would displace them, the result is a
+bare tail slice within the cap. This does not invoke `then` or guarantee that an oversized
+control trailer remains intact.
+
+Lines are separated by LF or CRLF, and their existing endings are retained. A terminating
+newline does not add a line, but a blank final line counts. Requesting more lines than exist
+selects the whole text, subject to the same cap. Negative `keep_tail_lines` values are rejected.
+
+This applies to the text after serialization and optional ANSI stripping, independently
+for `ToolReturn.return_value` and textual `content`. Binary fallbacks are unchanged.
+Tail-line selection adds no telemetry spans: it is a slicing choice within the existing
+tool-result reduction, rather than a separate operation.
+
+## Layering with Shell
+
+Keep Shell's native `max_output_chars` above the `ToolOutputLimits` thresholds. Use
+`tail` truncation for moderate command output and `Spill` for large output:
+
+```python
+from pydantic_ai import Agent
+from pydantic_ai.capabilities import LocalWorkspace
+
+from pydantic_ai_harness.shell import Shell
+from pydantic_ai_harness.tool_output_limits import (
+    Band,
+    Spill,
+    ToolOutputLimits,
+    Truncate,
+    TruncationStrategy,
+)
+
+tail = Truncate(max_chars=4_000, strategy=TruncationStrategy.tail)
+agent = Agent(
+    'anthropic:claude-opus-5-5',
+    capabilities=[
+        LocalWorkspace('.'),
+        Shell(allowed_commands=['git', 'rg', 'pytest'], max_output_chars=100_000),
+        ToolOutputLimits(
+            bands=[],
+            per_tool={
+                'run_command': [
+                    Band(over=20_000, action=Spill(then=tail)),
+                    Band(over=4_000, action=tail),
+                ],
+            },
+        ),
+    ],
+)
+```
+
+Only `run_command` uses these bands; `bands=[]` leaves other tools to their native limits.
+A tail slice retains an exit-code trailer when it fits in the retained suffix. It does not
+guarantee that an entire line survives a small budget; `head` can remove the trailer.
+
+Shell applies its native cap before `ToolOutputLimits` sees the result. With the spill
+threshold below that cap, a natively truncated result is stored instead of being truncated
+again, unless the store fails. The spill preview shows both ends and the model can use
+`read_tool_result` to inspect the stored text.
+
+Spilling preserves only the result received from Shell. It cannot recover content already
+removed by the native cap. A preview can contain both spill and native truncation notices;
+a native notice describes the stored result, not the shorter preview. A positive
+`Spill.preview_chars` value controls the preview's content budget; its header and omission
+marker add to that length.
+
 ## Size unit
 
 Thresholds are measured in characters by default. Set `over_tokens=True` to measure in
 estimated tokens (the same ~4-chars-per-token heuristic as `compaction`); pass a `tokenizer`
 callable for accuracy. `Truncate.max_chars` is always characters -- truncation is a
-character operation regardless of the threshold unit. Set `strip_ansi=True` to strip ANSI
-escape sequences from text returns before measuring and reducing.
+character operation regardless of the threshold unit. The cap includes the truncation marker
+and applies separately to each reduced text value. If the budget cannot fit both retained
+content and a complete marker, truncation keeps the selected slice without a marker. A
+non-positive cap returns an empty string. Set `strip_ansi=True` to strip ANSI escape sequences
+from text returns before measuring and reducing.
 
 ## Pageable structured spills
 
@@ -132,15 +234,66 @@ a size band that compact JSON would not. Strings and binary returns are never se
 returns below the smallest band pass through untouched, and a serializer that raises or
 returns non-text warns and falls back to compact JSON rather than losing the tool output.
 
+`bytes` inside a structured return render as the text they decode to. When one of them is not
+UTF-8 (a file read in binary mode, raw command output), every `bytes` value in the rendered
+JSON is base64-encoded instead, which is how Pydantic AI encodes `bytes` in the tool returns it
+sends to the model. `json_lines` makes that switch per record.
+
 ## Spill store
 
-Spilled payloads go through the narrow `OverflowStore` protocol. The default `LocalFileStore`
-writes one file per `(run_id, tool_call_id, retry)` under a stable root directory and keeps it
-after the run, so a later `read_tool_result` -- in this run or a subsequent agent/run -- can
-still reach it. The handle is backend-addressable (a relative key), not an absolute local
-path, so a durable backend (Temporal, a blob store, or the core `ExecutionEnvironment`
-workspace once #4352 lands) can resolve the same handle in another process. Supply your own
-backend with `store=...`.
+The default `WorkspaceStore` writes each spill as a file in the run's workspace, under
+`.pydantic-ai-harness/tool-output/` in the working directory, which is git-ignored. With a
+sandbox the files live in the sandbox. The handle is the file's absolute path, so a file tool
+such as `FileSystem`'s `read_file` can open it too. `read_tool_result` only opens handles
+inside the store's directory.
+
+To keep spills in a different workspace than the run's, pass a backend:
+
+```python
+from pydantic_ai.workspaces import LocalWorkspaceBackend
+from pydantic_ai_harness.tool_output_limits import ToolOutputLimits, WorkspaceStore
+
+spills_elsewhere = ToolOutputLimits(store=WorkspaceStore(workspace=LocalWorkspaceBackend('/var/spills')))
+```
+
+`workspace=` takes a backend, not the `LocalWorkspace` capability. Under a durable engine such
+as Temporal it is written in-process, not through the workflow.
+
+Spilled files are kept for the life of the workspace; they are not pruned by this capability.
+
+A read-only workspace cannot take spills: the spill warns and falls back to its `then` action (a
+bounded truncation by default). When a band can spill and the run has no workspace for the store
+to write to, the run fails at its start. For runs without a workspace, use `LocalFileStore`, which
+writes to the host's temp directory:
+
+```python
+from datetime import timedelta
+
+from pydantic_ai import Agent
+from pydantic_ai_harness.tool_output_limits import LocalFileStore, ToolOutputLimits
+
+store = LocalFileStore(cleanup_after=timedelta(hours=6))  # default: None = keep forever
+agent = Agent('anthropic:claude-opus-5-5', capabilities=[ToolOutputLimits(store=store)])
+```
+
+### `LocalFileStore` security model
+
+The local store root is stable so a later agent or run by the same user can read a spill. Its
+security does not come from per-instance isolation:
+
+- Without `base_dir`, the root is `pyai_harness_overflow-<euid>` under the system temp directory.
+- The root itself cannot be a symlink. Before each read or write on POSIX, it must also be owned
+  by the current user. Group and other permission bits are removed (`0700`). A symlinked or
+  foreign-owned root raises `PermissionError`; for a write, the band's `then` fallback runs.
+  Windows has no uid, so it uses the unsuffixed `pyai_harness_overflow` root and skips the
+  ownership check.
+- `read` resolves the target and rejects any path that escapes the root. Handle segments are
+  sanitized so a crafted handle cannot traverse out.
+
+Set `cleanup_after` to delete spills older than that age.
+
+Any other backend (a blob store, a durable engine's storage) implements the `OverflowStore`
+protocol and is passed as `store=...`:
 
 ```python
 from typing import Protocol
@@ -151,56 +304,12 @@ class OverflowStore(Protocol):
     async def read(self, handle: str) -> bytes: ...
 ```
 
-### Security model (shared root, not isolation)
-
-The store root is stable and shareable on purpose -- spilled files must be readable by a later
-agent or run -- so security does not come from per-instance isolation. It comes from two
-mechanisms: the root is created with `0700` (owner-only) permissions, and `read` resolves the
-target (following symlinks) and rejects anything that escapes the root via symlink, `..`, or
-an absolute path. Handle segments are also sanitized so a crafted handle cannot traverse out.
-
-### Cleanup: keep-forever by default, opt-in TTL pruning
-
-By default the store keeps spilled files forever -- deleting on run end would break a later
-agent that still wants to read a spill. To bound disk use, opt into age-based pruning:
-
-```python
-from datetime import timedelta
-
-from pydantic_ai import Agent
-from pydantic_ai_harness import ToolOutputLimits
-from pydantic_ai_harness.tool_output_limits import LocalFileStore
-
-store = LocalFileStore(cleanup_after=timedelta(hours=6))  # default: None = keep forever
-agent = Agent('openai:gpt-4o', capabilities=[ToolOutputLimits(store=store)])
-```
-
-When set, a `write` schedules a background prune (a daemon thread, off the hot path) that
-deletes files whose modification time (`st_mtime`) is older than `cleanup_after`. Pruning is
-non-blocking and non-erroring: any failure is caught and surfaced via `warnings.warn`, never
-propagated into the agent run, so cleanup can never fail a run or block the hot path.
-Last-read time (`st_atime`) is unreliable on `noatime`/`relatime` mounts and is not used.
-
-Prefer external cleanup (cron, a sweeper) over the in-process TTL? Point it at the store root
-and delete by mtime:
-
-```python
-import time
-from pathlib import Path
-
-root = Path('/tmp/pyai_harness_overflow')  # or your configured base_dir
-cutoff = time.time() - 6 * 3600
-for path in root.rglob('*'):
-    if path.is_file() and path.stat().st_mtime < cutoff:
-        path.unlink(missing_ok=True)
-```
-
 ## Usage accounting
 
 A built-in `Summarize` call is a real request to the model, so its full usage -- tokens and the
 request itself -- folds into the run's `ctx.usage`, exactly like `SummarizingCompaction`. Its nested
 run receives the parent limits unchanged except that a finite request limit reserves one request for
-the pending parent request.
+the pending parent request, and is filed under the parent run's `conversation_id`.
 
 By default `Summarize` inherits the running agent's model (`ctx.model`). Pass a model id or
 instance to `Summarize(model=...)` to override, or a `summarize` callable to bypass the
@@ -235,8 +344,8 @@ again on replay.
 
 - Supersedes the spill scope of PR #185 `ToolOutputManagement` (one-way truncate / spill with
   no read-back); this capability's truncation and ANSI / binary handling are harvested from it.
-- Consumes core [#4352](https://github.com/pydantic/pydantic-ai/issues/4352) (the canonical
-  queryable-file primitive) through the `OverflowStore` seam once it lands.
+- Writes spills through the run's workspace, so they sit beside the files that
+  [FileSystem](../filesystem/) and [Shell](../shell/) tools act on.
 - Distinct from `compaction`, which compresses or drops context already inside the window, and
   from `ClampOversizedMessages` (PR #286), which clamps runaway model responses, not tool
   returns.
