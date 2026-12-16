@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pydantic-ai-harness"
-version = "0.59.0+nace.1"
+version = "0.59.0+nace.2"
 description = "The official capability library and harness for Pydantic AI"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["genai-prices>=0.0.71", "httpx>=0.28.1", "json-repair>=0.58.0", "pydantic-ai-slim>=2.53.0"]
+dependencies = ["genai-prices>=0.0.71", "httpx>=0.28.1", "json-repair>=0.58.0", "pydantic-ai-slim>=2.58.0"]
 authors = [
     { name = "Douwe Maan", email = "douwe@pydantic.dev" },
     { name = "David SF", email = "david.sanchez@pydantic.dev" },
@@ -32,16 +32,16 @@ classifiers = [
 
 
 [project.optional-dependencies]
-anthropic = ["pydantic-ai-slim[anthropic]>=2.53.0"]
-cli = ["pydantic-ai-slim[cli]>=2.53.0"]
-code-mode = ["pydantic-ai-slim[duckduckgo]>=2.53.0", "pydantic-monty>=1.0.0,<2"]
+anthropic = ["pydantic-ai-slim[anthropic]>=2.58.0"]
+cli = ["pydantic-ai-slim[cli]>=2.58.0"]
+code-mode = ["pydantic-ai-slim[duckduckgo]>=2.58.0", "pydantic-monty>=1.0.0,<2"]
 # Extras metadata has no native redirect syntax, so aliases are represented as duplicate extras.
-codemode = ["pydantic-ai-slim[duckduckgo]>=2.53.0", "pydantic-monty>=1.0.0,<2"]
-researcher = ["pydantic-ai-slim[duckduckgo,web-fetch]>=2.53.0"]
-temporal = ["pydantic-ai-slim[temporal]>=2.53.0"]
-dbos = ["pydantic-ai-slim[dbos]>=2.53.0"]
+codemode = ["pydantic-ai-slim[duckduckgo]>=2.58.0", "pydantic-monty>=1.0.0,<2"]
+researcher = ["pydantic-ai-slim[duckduckgo,web-fetch]>=2.58.0"]
+temporal = ["pydantic-ai-slim[temporal]>=2.58.0"]
+dbos = ["pydantic-ai-slim[dbos]>=2.58.0"]
 # `logfire.variables` needs `pydantic_handlebars.extract_dependencies` (0.2.1), which logfire does not require.
-logfire = ["logfire>=4.31.0", "pydantic-ai-slim[spec]>=2.53.0", "pydantic-handlebars>=0.2.1"]
+logfire = ["logfire>=4.31.0", "pydantic-ai-slim[spec]>=2.58.0", "pydantic-handlebars>=0.2.1"]
 render = ["render>=1.2.0"]
 modal = ["modal>=1.5.2"]
 e2b = ["e2b>=2.48.0"]
@@ -67,12 +67,12 @@ playwright = ["idna>=3.4", "playwright>=1.61.0"]
 # FastMCP 3 resolves `beartype` 0.22 (via `py-key-value-aio`), which imports `typing.no_type_check_decorator` (removed in 3.15).
 # The beartype line is removable once beartype 0.23.0 final is released (tracked in #9455):
 # https://github.com/beartype/beartype/issues/618
-stackone = ["fastmcp>=3.4.5,<4", "beartype>=0.23.0rc2 ; python_version >= '3.15'", "pydantic-ai-slim[mcp]>=2.53.0"]
-ordinal = ["pydantic-ai-slim[mcp]>=2.53.0"]
-grain = ["pydantic-ai-slim[mcp]>=2.53.0"]
-day-ai = ["pydantic-ai-slim[mcp]>=2.53.0"]
-posthog = ["pydantic-ai-slim[mcp]>=2.53.0"]
-pylon = ["pydantic-ai-slim[mcp]>=2.53.0"]
+stackone = ["fastmcp>=3.4.5,<4", "beartype>=0.23.0rc2 ; python_version >= '3.15'", "pydantic-ai-slim[mcp]>=2.58.0"]
+ordinal = ["pydantic-ai-slim[mcp]>=2.58.0"]
+grain = ["pydantic-ai-slim[mcp]>=2.58.0"]
+day-ai = ["pydantic-ai-slim[mcp]>=2.58.0"]
+posthog = ["pydantic-ai-slim[mcp]>=2.58.0"]
+pylon = ["pydantic-ai-slim[mcp]>=2.58.0"]
 prompt-injection-defender = ["stackone-defender>=0.7.3,<0.8 ; python_full_version >= '3.11'"]
 # The base requirement keeps pattern detection installed on 3.15, where onnxruntime has no wheels yet.
 # Fold back into one `[onnx]` line once onnxruntime ships cp315 wheels (tracked in #9455):
@@ -81,13 +81,13 @@ prompt-injection-defender-ml = [
     "stackone-defender>=0.7.3,<0.8 ; python_full_version >= '3.11'",
     "stackone-defender[onnx]>=0.7.3,<0.8 ; python_full_version >= '3.11' and python_version < '3.15'",
 ]
-github = ["pydantic-ai-slim[mcp]>=2.53.0"]
-slack = ["pydantic-ai-slim[mcp]>=2.53.0"]
+github = ["pydantic-ai-slim[mcp]>=2.58.0"]
+slack = ["pydantic-ai-slim[mcp]>=2.58.0"]
 coder = ["ripgrep==14.1.0 ; sys_platform != 'android'"]
-logfire-mcp = ["pydantic-ai-slim[mcp]>=2.53.0"]
-linear = ["pydantic-ai-slim[mcp]>=2.53.0"]
-notion = ["pydantic-ai-slim[mcp]>=2.53.0"]
-google-workspace = ["pydantic-ai-slim[mcp]>=2.53.0"]
+logfire-mcp = ["pydantic-ai-slim[mcp]>=2.58.0"]
+linear = ["pydantic-ai-slim[mcp]>=2.58.0"]
+notion = ["pydantic-ai-slim[mcp]>=2.58.0"]
+google-workspace = ["pydantic-ai-slim[mcp]>=2.58.0"]
 
 [project.urls]
 Homepage = "https://pydantic.dev/docs/ai/harness/"
